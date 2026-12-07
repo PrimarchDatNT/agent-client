@@ -1,0 +1,1295 @@
+//! The window, laid out and colored as claude-sessions is: on the left the tree (the session as a card with
+//! its model, context and buttons, then the model API calls of each turn, then the protocol traffic), in the
+//! middle the chat drawn the way Claude Code draws itself in a terminal (`>` prompts on a band, `●` replies,
+//! tool lines with their `⎿` output, `✻ Working…` while a turn runs), on the right an inspector for the call or
+//! the traffic picked in the tree, and a status bar along the bottom.
+
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use agent_client_protocol::v1::schema::{PermissionOptionId, PermissionOptionKind, ToolCallStatus, ToolKind};
+use async_channel::{Receiver, Sender};
+use gpui::prelude::*;
+use gpui::{
+    AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    ScrollHandle, SharedString, Stateful, Subscription, Window, div, list, px,
+};
+use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::text::TextView;
+use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
+
+use crate::acp::{Command, Dir, Event};
+use crate::api::{ApiTrace, CallState, Item, Style};
+use crate::style::*;
+use crate::thread::{Entry, Thread};
+
+const MAC: bool = cfg!(target_os = "macos");
+/// claude-sessions' tree geometry: the connector line under the section caret, the icon column
+const LINE_X: f32 = 18.0;
+const ROW_X: f32 = 32.0;
+const CALL_H: f32 = 50.0;
+const SESSION_H: f32 = 56.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Starting,
+    Ready,
+    Running,
+    Closed,
+}
+
+/// What the inspector on the right shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Inspect {
+    None,
+    Call(usize),
+    Acp,
+}
+
+pub struct TraceLine {
+    pub at: f32,
+    pub dir: Dir,
+    pub text: String,
+}
+
+struct TraceRow {
+    first: usize,
+    count: usize,
+    key: String,
+}
+
+pub struct ChatView {
+    thread: Thread,
+    /// chat entries folded open (thinking, long tool output)
+    open: HashSet<usize>,
+    chat: ListState,
+    trace: Vec<TraceLine>,
+    /// the traffic list: runs of lines, a run of the same streamed chunk kind folded into one row
+    trace_rows: Vec<TraceRow>,
+    trace_open: HashSet<usize>,
+    trace_list: ListState,
+    /// token use of the last finished turn, from the prompt's result
+    turn: Option<String>,
+    api: ApiTrace,
+    /// sections of an inspected call shown whole: (row, section)
+    api_full: HashSet<(usize, usize)>,
+    inspect: Inspect,
+    /// the tree's sections folded: API calls, protocol
+    folded: [bool; 2],
+    tree_scroll: ScrollHandle,
+    inspect_scroll: ScrollHandle,
+    input: Entity<TextareaState>,
+    commands: Option<Sender<Command>>,
+    state: State,
+    agent: String,
+    /// where the agent runs: "hp · /tmp/acp-probe"
+    place: String,
+    session: String,
+    turn_started: Option<Instant>,
+    started: Instant,
+    _subs: Vec<Subscription>,
+}
+
+impl ChatView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        title: String,
+        place: String,
+        thread: Thread,
+        api: ApiTrace,
+        trace: Vec<TraceLine>,
+        link: Option<(Sender<Command>, Receiver<Event>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let chat = ListState::new(thread.entries.len(), ListAlignment::Top, px(600.));
+        chat.set_follow_mode(FollowMode::Tail);
+        let mut trace_rows = vec![];
+        let mut turn = None;
+        for (i, l) in trace.iter().enumerate() {
+            fold_in(&mut trace_rows, i, l);
+            turn = turn_usage(l).or(turn);
+        }
+        let trace_list = ListState::new(trace_rows.len(), ListAlignment::Top, px(600.));
+        trace_list.set_follow_mode(FollowMode::Tail);
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message Hermes…").submit_on_enter(true));
+        let sub = cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                let text = input.read(cx).value().to_string();
+                if text.trim().is_empty() || this.state != State::Ready {
+                    return;
+                }
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.send(text, cx);
+            }
+        });
+        let commands = link.as_ref().map(|(tx, _)| tx.clone());
+        let state = if link.is_some() { State::Starting } else { State::Ready };
+        if let Some((_, events)) = link {
+            cx.spawn(async move |this, cx| {
+                while let Ok(ev) = events.recv().await {
+                    if this.update(cx, |this, cx| this.on_event(ev, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        Self {
+            thread,
+            open: HashSet::new(),
+            chat,
+            trace,
+            trace_rows,
+            trace_open: HashSet::new(),
+            trace_list,
+            turn,
+            api,
+            api_full: HashSet::new(),
+            inspect: Inspect::None,
+            folded: [false, false],
+            tree_scroll: ScrollHandle::new(),
+            inspect_scroll: ScrollHandle::new(),
+            input,
+            commands,
+            state,
+            agent: title,
+            place,
+            session: String::new(),
+            turn_started: None,
+            started: Instant::now(),
+            _subs: vec![sub],
+        }
+    }
+
+    fn send(&mut self, text: String, cx: &mut Context<Self>) {
+        let c = self.thread.push(Entry::User(text.clone()));
+        self.changed(c);
+        if let Some(tx) = &self.commands {
+            let _ = tx.try_send(Command::Prompt(text));
+        }
+        self.state = State::Running;
+        self.turn_started = Some(Instant::now());
+        // the spinner and the seconds of "✻ Working…"
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                let going = this.update(cx, |this, cx| {
+                    cx.notify();
+                    this.state == State::Running
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if self.state == State::Running {
+            if let Some(tx) = &self.commands {
+                let _ = tx.try_send(Command::Cancel);
+            }
+        }
+        cx.notify();
+    }
+
+    fn changed(&mut self, c: crate::thread::Change) {
+        if c.new {
+            let n = self.chat.item_count();
+            self.chat.splice(n..n, 1);
+        } else {
+            self.chat.remeasure_items(c.index..c.index + 1);
+        }
+    }
+
+    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        match ev {
+            Event::Trace(dir, text) => {
+                let line = TraceLine { at: self.started.elapsed().as_secs_f32(), dir, text };
+                if let Some(u) = turn_usage(&line) {
+                    self.turn = Some(u);
+                }
+                self.trace.push(line);
+                let before = self.trace_rows.len();
+                fold_in(&mut self.trace_rows, self.trace.len() - 1, self.trace.last().unwrap());
+                if self.trace_rows.len() > before {
+                    self.trace_list.splice(before..before, 1);
+                } else {
+                    self.trace_list.remeasure_items(before - 1..before);
+                }
+            }
+            Event::Ready { agent, session } => {
+                self.agent = agent;
+                self.session = session;
+                self.state = State::Ready;
+            }
+            Event::Update(u) => {
+                if let Some(c) = self.thread.apply(u) {
+                    self.changed(c);
+                }
+            }
+            Event::Permission { id, request } => {
+                let c = self.thread.ask(id, &request);
+                self.changed(c);
+            }
+            Event::TurnEnded(why) => {
+                self.state = State::Ready;
+                self.turn_started = None;
+                if why != "EndTurn" {
+                    let c = self.thread.push(Entry::Notice(format!("turn ended: {why}")));
+                    self.changed(c);
+                }
+            }
+            Event::Closed(why) => {
+                self.state = State::Closed;
+                self.turn_started = None;
+                let c = self.thread.push(Entry::Notice(format!("connection closed: {why}")));
+                self.changed(c);
+            }
+            Event::Api(line) => {
+                let follow = self.tree_at_bottom();
+                if let Some(c) = self.api.apply(&line) {
+                    if c.new && follow {
+                        self.tree_scroll.scroll_to_bottom();
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn tree_at_bottom(&self) -> bool {
+        -self.tree_scroll.offset().y >= self.tree_scroll.max_offset().y - px(8.)
+    }
+
+    fn answer(&mut self, id: u64, option: Option<(String, String)>, cx: &mut Context<Self>) {
+        let label = option.as_ref().map_or("cancelled".to_string(), |o| o.1.clone());
+        if let Some(c) = self.thread.answer(id, label) {
+            self.changed(c);
+        }
+        if let Some(tx) = &self.commands {
+            let _ = tx.try_send(Command::Permission(id, option.map(|o| PermissionOptionId::new(o.0))));
+        }
+        cx.notify();
+    }
+
+    /// For `--shot`: the first thinking open, the first call in the inspector
+    /// (`SHOT_ACP=1`: the traffic instead, `SHOT_PLAIN=1`: no inspector).
+    #[cfg(feature = "shot")]
+    pub fn expand_for_shot(&mut self) {
+        if let Some(i) = self.thread.entries.iter().position(|e| matches!(e, Entry::Thought(_))) {
+            self.open.insert(i);
+        }
+        if let Some(i) = self.trace_rows.iter().position(|r| r.key.ends_with("agent_thought_chunk")) {
+            self.trace_open.insert(i);
+        }
+        let first_call = self.api.items.iter().position(|i| matches!(i, Item::Call(_)));
+        self.inspect = if std::env::var_os("SHOT_PLAIN").is_some() {
+            Inspect::None
+        } else if std::env::var_os("SHOT_ACP").is_some() || first_call.is_none() {
+            Inspect::Acp
+        } else {
+            Inspect::Call(first_call.unwrap())
+        };
+    }
+
+    fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.open.remove(&ix) {
+            self.open.insert(ix);
+        }
+        self.chat.remeasure_items(ix..ix + 1);
+        cx.notify();
+    }
+
+    fn toggle_trace(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if !self.trace_open.remove(&ix) {
+            self.trace_open.insert(ix);
+        }
+        self.trace_list.remeasure_items(ix..ix + 1);
+        cx.notify();
+    }
+
+    fn toggle_section(&mut self, ix: usize, section: usize, cx: &mut Context<Self>) {
+        if !self.api_full.remove(&(ix, section)) {
+            self.api_full.insert((ix, section));
+        }
+        cx.notify();
+    }
+
+    fn pick(&mut self, what: Inspect, cx: &mut Context<Self>) {
+        self.inspect = if self.inspect == what { Inspect::None } else { what };
+        self.inspect_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn model(&self) -> (String, String) {
+        let get = |k: &str| self.thread.config.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
+        (get("model"), get("thought_level"))
+    }
+
+    // ------------------------------------------------------------------------------------------ the tree
+
+    fn tree(&self, cx: &mut Context<Self>) -> AnyElement {
+        let header = h_flex()
+            .id("tree-header")
+            .h(px(40.))
+            .flex_none()
+            .pl(px(if MAC { 78. } else { 14. }))
+            .pr(px(14.))
+            .on_mouse_down(MouseButton::Left, drag_window)
+            .child(div().text_size(px(12.)).text_color(c(HEADER)).child("HERMES AGENT"))
+            .child(div().flex_1())
+            .child(div().text_size(px(11.5)).text_color(c(FG_DIM)).child(self.agent.clone()));
+        let calls = self.api.calls();
+        let running = self.api.items.iter().any(|i| matches!(i, Item::Call(c) if c.response.is_none() && c.error.is_none()));
+        let failed = self.api.items.iter().filter(|i| matches!(i, Item::Call(c) if c.error.is_some())).count();
+        let badge = if failed > 0 {
+            Some((format!("{failed} failed"), DANGER))
+        } else if running {
+            Some(("calling".to_string(), ACCENT))
+        } else {
+            None
+        };
+        let mut col = v_flex()
+            .w_full()
+            .pb(px(12.))
+            .child(section_header("tree-session", "SESSION".into(), None, None))
+            .child(self.session_card(cx))
+            .child(divider())
+            .child(section_header("tree-api", format!("API CALLS · {calls}"), badge, Some(self.folded[0])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.folded[0] = !this.folded[0];
+                cx.notify();
+            })));
+        if !self.folded[0] {
+            if self.api.items.is_empty() {
+                col = col.child(
+                    div()
+                        .pl(px(ROW_X))
+                        .pr(px(16.))
+                        .pb(px(6.))
+                        .text_size(px(12.))
+                        .text_color(c(FG_DIM))
+                        .whitespace_normal()
+                        .child("None yet. Each request Hermes sends to the model shows up here as it goes (the api-trace plugin on the Hermes host records them)."),
+                );
+            }
+            let n = self.api.items.len();
+            let mut turn_no = 0;
+            for (ix, item) in self.api.items.iter().enumerate() {
+                let last = ix + 1 == n;
+                col = col.child(match item {
+                    Item::Turn(t) => {
+                        turn_no += 1;
+                        turn_row(turn_no, &t.user, last)
+                    }
+                    Item::Call(call) => self.call_row(ix, self.api.summary(call), last, cx),
+                });
+            }
+        }
+        col = col.child(divider()).child(section_header("tree-acp", "PROTOCOL".into(), None, Some(self.folded[1])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.folded[1] = !this.folded[1];
+            cx.notify();
+        })));
+        if !self.folded[1] {
+            let selected = self.inspect == Inspect::Acp;
+            col = col.child(
+                tree_row("acp-row", 44., selected, true)
+                    .child(icon_box("⇄", WORK, 26.))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).text_color(c(FG_STRONG)).child("ACP traffic"))
+                            .child(div().text_size(px(12.)).text_color(c(FG_DIM)).truncate().child(format!("{} lines · JSON-RPC over the agent's stdio", self.trace.len()))),
+                    )
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.pick(Inspect::Acp, cx))),
+            );
+        }
+        v_flex()
+            .size_full()
+            .bg(c(BG_SIDE))
+            .child(header)
+            .child(div().id("tree").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.tree_scroll).child(col))
+            .into_any_element()
+    }
+
+    /// The session as claude-sessions draws its selected tab: a row on an accent card, its details under a hairline.
+    fn session_card(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (pill, pill_color) = match self.state {
+            State::Starting => (Some("Starting"), WAIT),
+            State::Running => (Some("Running"), ACCENT),
+            State::Closed => (Some("Closed"), DANGER),
+            State::Ready => (None, ACCENT),
+        };
+        let title = self.thread.title.clone().unwrap_or_else(|| if self.session.is_empty() { "Connecting…".into() } else { "New session".into() });
+        let (model, effort) = self.model();
+        let prompts = self.thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
+        let mut facts = vec![];
+        if !model.is_empty() {
+            facts.push(model);
+        }
+        if !effort.is_empty() {
+            facts.push(effort);
+        }
+        facts.push(format!("{prompts} prompt{}", if prompts == 1 { "" } else { "s" }));
+        let row = h_flex()
+            .h(px(SESSION_H))
+            .gap(px(12.))
+            .pl(px(7.))
+            .pr(px(10.))
+            .child(icon_box(">_", ACCENT, 34.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(c(FG_STRONG)).child(title))
+                            .when_some(pill, |d, p| d.child(pill_el(p, pill_color))),
+                    )
+                    .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(self.place.clone())),
+            );
+        let mut details = v_flex()
+            .px(px(9.))
+            .pt(px(8.))
+            .pb(px(10.))
+            .gap(px(8.))
+            .border_t_1()
+            .border_color(ca(ACCENT, 0.3))
+            .child(div().truncate().text_size(px(11.5)).text_color(c(FG_MUTED)).child(facts.join(" · ")));
+        if let Some((used, size)) = self.thread.usage {
+            let frac = if size == 0 { 0. } else { (used as f32 / size as f32).clamp(0., 1.) };
+            let color = if frac < 0.5 { FG_MUTED } else if frac < 0.8 { WAIT } else { DANGER };
+            details = details.child(
+                h_flex()
+                    .gap(px(10.))
+                    .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(c(BORDER)).child(div().h_full().w(gpui::relative(frac.max(0.004))).rounded(px(3.)).bg(c(color))))
+                    .child(div().text_size(px(12.)).text_color(c(color)).child(format!("{}k / {}", (used + 500) / 1000, tokens_short(size)))),
+            );
+        }
+        if let Some(turn) = &self.turn {
+            details = details.child(div().truncate().text_size(px(11.5)).text_color(c(FG_DIM)).child(format!("last turn · {turn}")));
+        }
+        let mut buttons = h_flex().gap(px(5.)).flex_wrap();
+        if self.state == State::Running {
+            buttons = buttons.child(button("stop", "Stop", DANGER, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))));
+        }
+        if !self.session.is_empty() {
+            let id = self.session.clone();
+            buttons = buttons.child(button("copy-id", "Copy session id", FG, false).on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(id.clone()))));
+        }
+        if self.inspect != Inspect::None {
+            buttons = buttons.child(button("close-inspector", "Close inspector", FG, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.inspect = Inspect::None;
+                cx.notify();
+            })));
+        }
+        details = details.child(buttons);
+        div()
+            .w_full()
+            .relative()
+            .child(connector(SESSION_H / 2. + 1., true, ACCENT))
+            .child(
+                v_flex()
+                    .ml(px(ROW_X - 7.))
+                    .mr(px(8.))
+                    .mb(px(6.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(ca(ACCENT, 0.65))
+                    .bg(ca(ACCENT, 0.12))
+                    .child(row)
+                    .child(details),
+            )
+            .into_any_element()
+    }
+
+    fn call_row(&self, ix: usize, s: crate::api::CallSummary, last: bool, cx: &mut Context<Self>) -> AnyElement {
+        let selected = self.inspect == Inspect::Call(ix);
+        let (glyph, color) = match s.state {
+            CallState::Waiting => ("…", WAIT),
+            CallState::Done if s.runs.iter().any(|r| r.ok == Some(false)) => ("!", WAIT),
+            CallState::Done => ("✓", ACCENT),
+            CallState::Failed => ("✗", DANGER),
+        };
+        // one tool: its name and command; more: their names
+        let (what, brief) = if s.runs.len() == 1 {
+            (s.runs[0].name.clone(), s.runs[0].brief.clone())
+        } else if !s.runs.is_empty() {
+            (s.runs.iter().map(|r| r.name.clone()).collect::<Vec<_>>().join(", "), String::new())
+        } else {
+            let what = match (s.state, s.finish.as_str()) {
+                (CallState::Waiting, _) => "waiting for the model…".to_string(),
+                (CallState::Failed, f) => f.to_string(),
+                (_, "stop") => "answer".to_string(),
+                (_, f) => f.to_string(),
+            };
+            (what, String::new())
+        };
+        let right = if s.state == CallState::Failed { String::new() } else { s.timing.split(" · ").next().unwrap_or("").to_string() };
+        tree_row(SharedString::from(format!("call-{ix}")), CALL_H, selected, last)
+            .child(icon_box(glyph, color, 26.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(div().flex_none().text_size(px(13.5)).text_color(c(FG_MUTED)).child(format!("#{}", s.n)))
+                            .child(div().flex_none().text_size(px(13.5)).text_color(c(FG_STRONG)).child(what))
+                            .child(div().flex_1().min_w_0().truncate().font_family(fonts(cx).mono).text_size(px(12.)).text_color(c(FG_DIM)).child(brief))
+                            .child(div().flex_none().text_size(px(12.)).text_color(c(FG_MUTED)).child(right)),
+                    )
+                    .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(if s.tokens.is_empty() { s.model.clone() } else { s.tokens.clone() })),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(Inspect::Call(ix), cx)))
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------ the chat
+
+    fn main_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.entity();
+        let fonts = fonts(cx);
+        let chat = list(self.chat.clone(), move |ix, _window, cx| chat_row(&view, ix, cx)).size_full();
+        let (model, effort) = self.model();
+        let model = model.rsplit(" · ").next().unwrap_or("").to_string();
+        let mut footer = vec![];
+        if !model.is_empty() {
+            footer.push(model);
+        }
+        if !effort.is_empty() {
+            footer.push(effort);
+        }
+        if let Some((used, size)) = self.thread.usage {
+            footer.push(format!("ctx {}k ({}%)", (used + 500) / 1000, if size == 0 { 0 } else { used * 100 / size }));
+        }
+        let working = self.turn_started.map(|t| {
+            let secs = t.elapsed().as_secs_f32();
+            let frames = ["✻", "✶", "✳", "✢", "·", "✢", "✳", "✶"];
+            (frames[(secs * 4.) as usize % frames.len()], secs as u64)
+        });
+        v_flex()
+            .size_full()
+            .bg(c(TERM_BG))
+            .font_family(fonts.mono.clone())
+            .text_size(px(13.))
+            .child(div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(16.)).child(chat))
+            .when_some(working, |d, (glyph, secs)| {
+                d.child(h_flex().px(px(22.)).pb(px(8.)).gap(px(8.)).text_color(c(SPIN)).child(glyph).child(format!("Working… ({secs}s · esc to interrupt)")))
+            })
+            .child(
+                h_flex()
+                    .mx(px(16.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_start()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(BORDER_INPUT))
+                    .child(div().pt(px(3.)).text_color(c(FG_DIM)).child(">"))
+                    .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).child(Textarea::new(&self.input).appearance(false))),
+            )
+            .child(
+                h_flex()
+                    .px(px(26.))
+                    .pt(px(5.))
+                    .pb(px(9.))
+                    .text_size(px(12.))
+                    .text_color(c(FG_DIM))
+                    .child(div().min_w_0().truncate().child(footer.join(" · "))),
+            )
+            .into_any_element()
+    }
+
+    // ------------------------------------------------------------------------------------------ the inspector
+
+    fn inspector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let view = cx.entity();
+        let fonts = fonts(cx);
+        let (title, sub, body): (String, String, AnyElement) = match self.inspect {
+            Inspect::None => return None,
+            Inspect::Acp => {
+                let rows = list(self.trace_list.clone(), {
+                    let view = view.clone();
+                    move |ix, _window, cx| trace_row(&view, ix, cx)
+                })
+                .size_full();
+                ("ACP TRAFFIC".into(), format!("{} lines · click a row for its JSON", self.trace.len()), div().size_full().pb(px(8.)).child(rows).into_any_element())
+            }
+            Inspect::Call(ix) => {
+                let Some(Item::Call(call)) = self.api.items.get(ix) else { return None };
+                let s = self.api.summary(call);
+                let sections: Vec<AnyElement> = self
+                    .api
+                    .sections(call)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, sec)| {
+                        let full = self.api_full.contains(&(ix, i));
+                        section_el(&view, ix, i, sec, full, &fonts)
+                    })
+                    .collect();
+                let body = div()
+                    .id("inspect")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.inspect_scroll)
+                    .child(
+                        v_flex()
+                            .px(px(16.))
+                            .pt(px(2.))
+                            .pb(px(20.))
+                            .gap(px(8.))
+                            .when(!s.tokens.is_empty(), |d| d.child(div().pb(px(4.)).text_size(px(12.5)).text_color(c(FG_MUTED)).child(s.tokens.clone())))
+                            .children(sections),
+                    );
+                let sub = [s.model.clone(), s.timing.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
+                (format!("CALL #{}", s.n), sub, body.into_any_element())
+            }
+        };
+        Some(
+            v_flex()
+                .size_full()
+                .bg(c(BG_SIDE))
+                .child(
+                    h_flex()
+                        .id("inspector-header")
+                        .h(px(40.))
+                        .flex_none()
+                        .pl(px(16.))
+                        .pr(px(8.))
+                        .gap(px(10.))
+                        .on_mouse_down(MouseButton::Left, drag_window)
+                        .child(div().flex_none().text_size(px(12.)).text_color(c(HEADER)).child(title))
+                        .child(div().flex_1().min_w_0().truncate().text_size(px(11.5)).text_color(c(FG_DIM)).child(sub))
+                        .child(
+                            div()
+                                .id("inspector-close")
+                                .size(px(28.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(ca(0xffffff, 0.07)))
+                                .text_size(px(16.))
+                                .text_color(c(FG_MUTED))
+                                .child("×")
+                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                    this.inspect = Inspect::None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().flex_1().min_h_0().child(body))
+                .into_any_element(),
+        )
+    }
+
+    fn status_bar(&self) -> AnyElement {
+        let (label, color) = match self.state {
+            State::Starting => ("starting".to_string(), WAIT),
+            State::Ready => ("ready".to_string(), ACCENT),
+            State::Running => (format!("working · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), ACCENT),
+            State::Closed => ("closed".to_string(), DANGER),
+        };
+        let calls = self.api.calls();
+        let trace = if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() };
+        h_flex()
+            .h(px(26.))
+            .flex_none()
+            .px(px(10.))
+            .gap(px(16.))
+            .bg(c(BG_TITLE))
+            .border_t_1()
+            .border_color(c(BORDER))
+            .text_size(px(11.5))
+            .child(h_flex().flex_none().gap(px(6.)).child(div().size(px(7.)).rounded_full().bg(c(color))).child(div().text_color(c(FG_MUTED)).child(label)))
+            .child(div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right"))
+            .child(div().flex_1())
+            .child(div().flex_none().text_color(c(FG_MUTED)).child(trace))
+            .into_any_element()
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let fonts = fonts(cx);
+        let tree = self.tree(cx);
+        let main = self.main_pane(cx);
+        let body = match self.inspector(cx) {
+            Some(inspector) => h_resizable("columns-3")
+                .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
+                .child(resizable_panel().child(main))
+                .child(resizable_panel().size(px(540.)).size_range(px(320.)..px(1100.)).child(inspector))
+                .into_any_element(),
+            None => h_resizable("columns-2")
+                .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
+                .child(resizable_panel().child(main))
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .bg(c(BG_SIDE))
+            .text_color(c(FG))
+            .font_family(fonts.ui)
+            .font_weight(FontWeight::MEDIUM)
+            .text_size(px(13.5))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && this.state == State::Running {
+                    this.stop(cx);
+                }
+            }))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.status_bar())
+    }
+}
+
+// ---------------------------------------------------------------------------------------------- tree pieces
+
+/// The headers stand in for the title bar (hidden on macOS): drag to move the window, double-click to zoom it.
+fn drag_window(e: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
+    if e.click_count == 2 {
+        window.titlebar_double_click();
+    } else {
+        window.start_window_move();
+    }
+}
+
+/// A section header as claude-sessions draws one: caret, 11.5 px capitals, an optional badge on the right.
+fn section_header(id: &'static str, label: String, badge: Option<(String, u32)>, folded: Option<bool>) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .h(px(32.))
+        .mx(px(6.))
+        .rounded(px(6.))
+        .when(folded.is_some(), |d| d.cursor_pointer().hover(|s| s.bg(ca(0xffffff, 0.03))))
+        .child(div().w(px(LINE_X * 2. - 12.)).flex_none().flex().justify_center().text_size(px(9.)).text_color(c(HEADER)).child(if folded == Some(true) { "▶" } else { "▼" }))
+        .child(div().text_size(px(11.5)).text_color(c(HEADER)).child(label))
+        .child(div().flex_1())
+        .when_some(badge, |d, (text, color)| {
+            d.child(div().mr(px(10.)).px(px(7.)).h(px(18.)).flex().items_center().rounded(px(9.)).bg(ca(color, 0.16)).text_size(px(11.)).text_color(c(color)).child(text))
+        })
+}
+
+/// The hairline between two sections, across the tree's full width.
+fn divider() -> Div {
+    div().h(px(13.)).flex().items_center().child(div().w_full().h(px(1.)).bg(c(BORDER_INPUT)))
+}
+
+/// The vertical guide under the section caret and the branch to this row (claude-sessions' connectors).
+fn connector(mid: f32, last: bool, color: u32) -> Div {
+    let line = div().absolute().left(px(LINE_X - 0.75)).top(px(0.)).w(px(1.5)).bg(c(GUIDE));
+    let line = if last { line.h(px(mid)) } else { line.bottom(px(0.)) };
+    let picked = color != GUIDE;
+    div()
+        .absolute()
+        .left(px(0.))
+        .top(px(0.))
+        .bottom(px(0.))
+        .w(px(ROW_X))
+        .child(line)
+        .child(div().absolute().left(px(LINE_X)).top(px(mid - 0.75)).w(px(ROW_X - 3. - LINE_X)).h(px(if picked { 2. } else { 1.5 })).bg(c(color)))
+        .when(picked, |d| d.child(div().absolute().left(px(LINE_X - 2.5)).top(px(mid - 2.5)).size(px(5.)).rounded_full().bg(c(color))))
+}
+
+/// A clickable tree row of `h` px: connector, then the card-shaped area that hovers and selects.
+fn tree_row(id: impl Into<SharedString>, h: f32, selected: bool, last: bool) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let stub = if selected { ACCENT } else { GUIDE };
+    h_flex()
+        .id(id)
+        .relative()
+        .w_full()
+        .h(px(h + 3.))
+        .cursor_pointer()
+        .child(connector((h + 3.) / 2., last, stub))
+        .child(
+            div()
+                .absolute()
+                .left(px(ROW_X - 7.))
+                .right(px(8.))
+                .top(px(2.))
+                .bottom(px(1.))
+                .rounded(px(8.))
+                .when(selected, |d| d.bg(ca(ACCENT, 0.12)).border_1().border_color(ca(ACCENT, 0.65))),
+        )
+        .gap(px(12.))
+        .pl(px(ROW_X))
+        .pr(px(18.))
+}
+
+fn turn_row(n: usize, user: &str, last: bool) -> AnyElement {
+    h_flex()
+        .relative()
+        .w_full()
+        .h(px(28.))
+        .child(connector(14., last, GUIDE))
+        .pl(px(ROW_X + 2.))
+        .pr(px(16.))
+        .gap(px(8.))
+        .child(div().flex_none().text_size(px(11.)).text_color(c(HEADER)).child(format!("TURN {n}")))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(first_line(user)))
+        .into_any_element()
+}
+
+/// A square icon: a glyph in a color on a faint fill of it.
+fn icon_box(glyph: &str, color: u32, size: f32) -> Div {
+    div()
+        .flex_none()
+        .size(px(size))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(size * 0.26))
+        .bg(ca(color, 0.16))
+        .border_1()
+        .border_color(ca(color, 0.4))
+        .text_size(px(size * 0.42))
+        .font_weight(FontWeight::BOLD)
+        .text_color(c(color))
+        .child(glyph.to_string())
+}
+
+/// claude-sessions' status pill: text in its color on a faint fill, in a rounded border.
+fn pill_el(text: &str, color: u32) -> Div {
+    div()
+        .flex_none()
+        .h(px(19.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .rounded(px(9.5))
+        .bg(ca(color, 0.14))
+        .border_1()
+        .border_color(ca(color, 0.6))
+        .text_size(px(11.5))
+        .text_color(c(color))
+        .child(text.to_string())
+}
+
+/// A small button as claude-sessions' details have them (`tint` fills it faintly in its color).
+fn button(id: &'static str, label: &str, color: u32, tint: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(24.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .bg(if tint { ca(color, 0.12) } else { c(BG_INPUT) })
+        .border_1()
+        .border_color(c(BORDER_INPUT))
+        .text_size(px(11.5))
+        .text_color(c(if tint { color } else { FG }))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(SEL_OFF)))
+        .child(label.to_string())
+}
+
+fn tokens_short(n: u64) -> String {
+    if n >= 1_000_000 { format!("{:.1}M", n as f64 / 1e6).replace(".0M", "M") } else { format!("{}k", n / 1000) }
+}
+
+fn first_line(text: &str) -> String {
+    text.trim().lines().next().unwrap_or("").chars().take(200).collect()
+}
+
+// ---------------------------------------------------------------------------------------------- chat rows
+
+/// `text` cut to its first lines and at most `max_chars`, saying how much was left out.
+fn clip(text: &str, max_lines: usize, max_chars: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown = lines.iter().take(max_lines).copied().collect::<Vec<_>>().join("\n");
+    if shown.len() > max_chars {
+        let cut = (0..=max_chars).rev().find(|&i| shown.is_char_boundary(i)).unwrap_or(0);
+        shown.truncate(cut);
+        let rest = text.chars().count().saturating_sub(shown.chars().count());
+        shown.push_str(&format!(" … {rest} more chars"));
+    } else if lines.len() > max_lines {
+        shown.push_str(&format!("\n… +{} lines", lines.len() - max_lines));
+    }
+    shown
+}
+
+/// How much text a block cut to `lines` shows: long lines (a prompt's paragraphs) count too.
+fn char_cap(lines: usize) -> usize {
+    if lines == usize::MAX { 400_000 } else { (lines * 300).min(6_000) }
+}
+
+/// A tool line's name and argument, as Claude Code writes `Bash(ls -1)`: Hermes titles read `terminal: ls -1`.
+fn tool_head(t: &crate::thread::Tool) -> (String, String) {
+    let (name, rest) = match t.title.split_once(':') {
+        Some((n, r)) => (n.trim().to_string(), r.trim().to_string()),
+        None => (t.title.trim().to_string(), String::new()),
+    };
+    let arg = if t.kind == ToolKind::Execute && !t.input.is_empty() { t.input.lines().next().unwrap_or("").to_string() } else { rest };
+    (name, arg.chars().take(160).collect())
+}
+
+/// Hermes's tool results are markdown ("terminal result", "- **output:** …", fenced blocks): plain lines instead.
+fn tidy(output: &str) -> String {
+    let mut out: Vec<String> = vec![];
+    for (i, line) in output.lines().enumerate() {
+        if i == 0 && line.trim_end().ends_with(" result") {
+            continue;
+        }
+        if line.trim_start().starts_with("```") {
+            continue;
+        }
+        let line = match line.strip_prefix("- **").and_then(|r| r.split_once(":**")) {
+            Some(("output", v)) => v.trim_start().to_string(),
+            Some((k, v)) => format!("{k}: {}", v.trim()),
+            None => line.to_string(),
+        };
+        if line.trim().is_empty() && out.last().is_some_and(|l| l.trim().is_empty()) {
+            continue;
+        }
+        out.push(line);
+    }
+    while out.first().is_some_and(|l| l.trim().is_empty()) {
+        out.remove(0);
+    }
+    out.join("\n").trim_end().to_string()
+}
+
+/// A line with a gutter: `mark` in a fixed column (the bullet), the body beside it.
+fn gutter(mark: impl IntoElement, body: impl IntoElement) -> Div {
+    h_flex().w_full().items_start().child(div().w(px(20.)).flex_none().child(mark)).child(div().flex_1().min_w_0().child(body))
+}
+
+fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
+    let (entry, open) = {
+        let this = view.read(cx);
+        let Some(e) = this.thread.entries.get(ix) else { return div().into_any_element() };
+        (e.clone(), this.open.contains(&ix))
+    };
+    let toggle = {
+        let view = view.clone();
+        move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle(ix, cx))
+    };
+    let body: AnyElement = match entry {
+        Entry::User(text) => gutter(div().text_color(c(FG_DIM)).child(">"), div().whitespace_normal().text_color(c(FG_STRONG)).child(text))
+            .bg(c(BG_INPUT))
+            .px(px(8.))
+            .py(px(5.))
+            .into_any_element(),
+        Entry::Agent(text) => gutter(div().text_color(c(FG)).child("●"), div().text_color(c(FG)).child(TextView::markdown(SharedString::from(format!("agent-{ix}")), text))).into_any_element(),
+        Entry::Thought(text) => {
+            let preview: String = text.trim().lines().last().unwrap_or("").chars().take(140).collect();
+            v_flex()
+                .w_full()
+                .gap(px(4.))
+                .child(gutter(
+                    div().text_color(c(FG_DIM)).child("✻"),
+                    h_flex()
+                        .id(SharedString::from(format!("think-{ix}")))
+                        .gap(px(8.))
+                        .cursor_pointer()
+                        .text_color(c(FG_DIM))
+                        .child(div().flex_none().italic().child(if open { "Thinking ▾" } else { "Thinking…" }))
+                        .when(!open, |d| d.child(div().flex_1().min_w_0().italic().truncate().text_color(c(GUIDE)).child(preview)))
+                        .on_click(toggle),
+                ))
+                .when(open, |d| d.child(gutter(div(), div().italic().whitespace_normal().text_color(c(FG_DIM)).child(text))))
+                .into_any_element()
+        }
+        Entry::Tool(tool) => {
+            let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
+            let bullet = match tool.status {
+                ToolCallStatus::Completed => TOOL_OK,
+                ToolCallStatus::Failed => DANGER,
+                _ => FG_DIM,
+            };
+            let (name, arg) = tool_head(&tool);
+            let output = tidy(&tool.output);
+            let lines = output.lines().count();
+            let shown = if open { clip(&output, 400, 60_000) } else { clip(&output, 3, 600) };
+            let long_input = tool.input.lines().count() > 1 || tool.input.chars().count() > 160;
+            let out_text = if output.is_empty() {
+                if running { "Running…".to_string() } else { "(no output)".to_string() }
+            } else if !open && lines > 3 {
+                format!("{shown} (click to expand)")
+            } else {
+                shown
+            };
+            v_flex()
+                .w_full()
+                .gap(px(2.))
+                .child(gutter(
+                    div().text_color(c(bullet)).child("●"),
+                    h_flex()
+                        .id(SharedString::from(format!("tool-{ix}")))
+                        .cursor_pointer()
+                        .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(c(FG_STRONG)).child(name))
+                        .child(div().min_w_0().truncate().text_color(c(FG)).child(format!("({arg})")))
+                        .on_click(toggle.clone()),
+                ))
+                .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(FG_MUTED)).child(format!("$ {}", tool.input)))))
+                .child(gutter(
+                    div(),
+                    h_flex()
+                        .id(SharedString::from(format!("tool-out-{ix}")))
+                        .items_start()
+                        .cursor_pointer()
+                        .on_click(toggle)
+                        .child(div().w(px(32.)).flex_none().text_color(c(FG_DIM)).child("⎿"))
+                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(FG_DIM)).child(out_text)),
+                ))
+                .into_any_element()
+        }
+        Entry::Plan(items) => v_flex()
+            .w_full()
+            .gap(px(2.))
+            .child(gutter(div().text_color(c(FG)).child("●"), div().font_weight(FontWeight::BOLD).text_color(c(FG_STRONG)).child("Plan")))
+            .children(items.into_iter().enumerate().map(|(k, i)| {
+                let (mark, color) = if i.done {
+                    ("☒", FG_DIM)
+                } else if i.active {
+                    ("☐", FG_STRONG)
+                } else {
+                    ("☐", FG)
+                };
+                gutter(
+                    div(),
+                    h_flex()
+                        .items_start()
+                        .child(div().w(px(32.)).flex_none().text_color(c(FG_DIM)).child(if k == 0 { "⎿" } else { "" }))
+                        .child(div().flex_none().w(px(20.)).text_color(c(color)).child(mark))
+                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(color)).when(i.active, |d| d.font_weight(FontWeight::BOLD)).child(i.text)),
+                )
+            }))
+            .into_any_element(),
+        Entry::Permission(p) => {
+            let mut buttons = h_flex().gap(px(6.)).flex_wrap();
+            match &p.answer {
+                Some(a) => buttons = buttons.child(div().text_color(c(FG_DIM)).child(format!("→ {a}"))),
+                None => {
+                    for (k, (id, name, kind)) in p.options.iter().cloned().enumerate() {
+                        let view = view.clone();
+                        let pid = p.id;
+                        let allow = matches!(kind, PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways);
+                        let color = if allow { ACCENT } else { DANGER };
+                        let b = div()
+                            .id(SharedString::from(format!("perm-{ix}-{k}")))
+                            .h(px(24.))
+                            .px(px(10.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(ca(color, 0.12))
+                            .border_1()
+                            .border_color(ca(color, 0.55))
+                            .text_color(c(color))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(ca(color, 0.22)))
+                            .child(format!("{}. {name}", k + 1));
+                        buttons = buttons.child(b.on_click(move |_, _, cx| view.update(cx, |this, cx| this.answer(pid, Some((id.clone(), name.clone())), cx))));
+                    }
+                }
+            }
+            v_flex()
+                .w_full()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(ca(WAIT, 0.6))
+                .bg(ca(WAIT, 0.05))
+                .child(div().whitespace_normal().text_color(c(FG_STRONG)).child(format!("Allow {}?", p.title)))
+                .child(buttons)
+                .into_any_element()
+        }
+        Entry::Notice(text) => gutter(div().text_color(c(FG_DIM)).child("·"), div().text_color(c(FG_DIM)).child(text)).into_any_element(),
+    };
+    div().w_full().pb(px(14.)).child(body).into_any_element()
+}
+
+// ---------------------------------------------------------------------------------------------- inspector rows
+
+/// One block of an inspected call; a title that says "all N lines" opens the rest of its text.
+fn section_el(view: &Entity<ChatView>, ix: usize, i: usize, sec: crate::api::Section, full: bool, fonts: &Fonts) -> AnyElement {
+    if sec.style == Style::Heading {
+        return div()
+            .mt(px(6.))
+            .pt(px(10.))
+            .border_t_1()
+            .border_color(c(BORDER))
+            .text_size(px(11.5))
+            .text_color(c(HEADER))
+            .whitespace_normal()
+            .child(sec.title)
+            .into_any_element();
+    }
+    let total = sec.body.lines().count();
+    let can_open = sec.lines > 0 && (total > sec.lines || sec.body.len() > char_cap(sec.lines));
+    let lines = if full { usize::MAX } else { sec.lines };
+    let view = view.clone();
+    let title = h_flex()
+        .id(SharedString::from(format!("sec-{ix}-{i}")))
+        .gap(px(8.))
+        .text_size(px(11.5))
+        .text_color(c(if sec.style == Style::Error { DANGER } else { FG_DIM }))
+        .child(div().min_w_0().truncate().child(sec.title))
+        .when(can_open, |d| {
+            d.cursor_pointer()
+                .child(div().flex_none().text_color(c(ACCENT)).child(if full { "show less".to_string() } else { format!("all {total} lines") }))
+                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_section(ix, i, cx)))
+        });
+    let text = clip(&sec.body, lines, char_cap(lines));
+    let body: Option<AnyElement> = (!sec.body.is_empty() && sec.lines > 0).then(|| match sec.style {
+        Style::Mono | Style::Error => div()
+            .w_full()
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(6.))
+            .bg(c(TERM_BG))
+            .border_1()
+            .border_color(c(if sec.style == Style::Error { 0x5a3431 } else { BORDER }))
+            .font_family(fonts.mono.clone())
+            .text_size(px(12.5))
+            .text_color(c(if sec.style == Style::Error { DANGER } else { FG }))
+            .whitespace_normal()
+            .child(text)
+            .into_any_element(),
+        Style::Thought => div().italic().text_size(px(13.)).text_color(c(FG_DIM)).whitespace_normal().child(text).into_any_element(),
+        _ => div().text_size(px(13.5)).text_color(c(FG)).whitespace_normal().child(text).into_any_element(),
+    });
+    v_flex().w_full().gap(px(4.)).child(title).children(body).into_any_element()
+}
+
+fn trace_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
+    let (at, dir, summary, count, full) = {
+        let this = view.read(cx);
+        let Some(r) = this.trace_rows.get(ix) else { return div().into_any_element() };
+        let first = &this.trace[r.first];
+        let full = if !this.trace_open.contains(&ix) {
+            None
+        } else if r.count > 1 {
+            // a folded run of chunks: their text, joined
+            Some((r.first..r.first + r.count).filter_map(|i| chunk_text(&this.trace[i].text)).collect::<String>())
+        } else {
+            Some(match serde_json::from_str::<serde_json::Value>(&first.text) {
+                Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+                Err(_) => first.text.clone(),
+            })
+        };
+        (first.at, first.dir, r.key.clone(), r.count, full)
+    };
+    let fonts = fonts(cx);
+    let (arrow, color) = match dir {
+        Dir::Out => ("→", WORK),
+        Dir::In => ("←", ACCENT),
+        Dir::Err => ("!", FG_DIM),
+    };
+    let view = view.clone();
+    v_flex()
+        .id(SharedString::from(format!("trace-{ix}")))
+        .w_full()
+        .px(px(16.))
+        .py(px(2.))
+        .cursor_pointer()
+        .hover(|s| s.bg(ca(0xffffff, 0.04)))
+        .on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_trace(ix, cx)))
+        .font_family(fonts.mono)
+        .text_size(px(12.))
+        .child(
+            h_flex()
+                .gap(px(8.))
+                .child(div().flex_none().text_color(c(FG_DIM)).child(format!("{at:6.2}")))
+                .child(div().flex_none().text_color(c(color)).child(arrow))
+                .child(div().min_w_0().truncate().text_color(c(if dir == Dir::Err { FG_DIM } else { FG })).child(summary))
+                .when(count > 1, |d| d.child(div().flex_none().text_color(c(FG_DIM)).child(format!("×{count}")))),
+        )
+        .when_some(full, |d, full| d.child(div().pl(px(24.)).pb(px(4.)).whitespace_normal().text_color(c(FG_MUTED)).child(full)))
+        .into_any_element()
+}
+
+/// Adds line `i` to the rows: onto the last row when both are the same kind of streamed chunk.
+fn fold_in(rows: &mut Vec<TraceRow>, i: usize, line: &TraceLine) {
+    let key = summary(line);
+    if let Some(last) = rows.last_mut() {
+        if last.key == key && key.ends_with("_chunk") && last.first + last.count == i {
+            last.count += 1;
+            return;
+        }
+    }
+    rows.push(TraceRow { first: i, count: 1, key });
+}
+
+/// One line of traffic in a few words: the method (and update kind), or result / error with its id.
+fn summary(line: &TraceLine) -> String {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&line.text) else {
+        return line.text.chars().take(160).collect();
+    };
+    let method = v.get("method").and_then(|m| m.as_str());
+    let kind = v.pointer("/params/update/sessionUpdate").and_then(|m| m.as_str());
+    match (method, kind) {
+        (Some(m), Some(k)) => format!("{m} · {k}"),
+        (Some(m), None) => m.to_string(),
+        (None, _) if v.get("result").is_some() => match v.pointer("/result/stopReason").and_then(|r| r.as_str()) {
+            Some(stop) => format!("result {} · {stop}", short_id(&v)),
+            None => format!("result {}", short_id(&v)),
+        },
+        (None, _) if v.get("error").is_some() => {
+            format!("error {} {}", short_id(&v), v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or(""))
+        }
+        _ => line.text.chars().take(160).collect(),
+    }
+}
+
+fn chunk_text(text: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(text).ok()?;
+    v.pointer("/params/update/content/text")?.as_str().map(String::from)
+}
+
+/// "in 14.8k (14.7k cached) · out 78 · think 16" from a prompt result that reports usage.
+fn turn_usage(line: &TraceLine) -> Option<String> {
+    if line.dir != Dir::In {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&line.text).ok()?;
+    let u = v.pointer("/result/usage")?;
+    let n = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+    let k = |x: u64| if x >= 1000 { format!("{:.1}k", x as f64 / 1000.0) } else { x.to_string() };
+    let mut s = format!("in {}", k(n("inputTokens")));
+    if n("cachedReadTokens") > 0 {
+        s.push_str(&format!(" ({} cached)", k(n("cachedReadTokens"))));
+    }
+    s.push_str(&format!(" · out {}", k(n("outputTokens"))));
+    if n("thoughtTokens") > 0 {
+        s.push_str(&format!(" · think {}", k(n("thoughtTokens"))));
+    }
+    Some(s)
+}
+
+/// A JSON-RPC id, short: numbers as they are, string ids (uuids) cut to 8 characters.
+fn short_id(v: &serde_json::Value) -> String {
+    match v.get("id") {
+        Some(serde_json::Value::String(s)) => format!("#{}", s.chars().take(8).collect::<String>()),
+        Some(other) => format!("#{other}"),
+        None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hermes_tool_results_read_as_plain_lines() {
+        assert_eq!(tidy("terminal result\n- **output:** a.txt\nb.txt\n- **exit_code:** 0"), "a.txt\nb.txt\nexit_code: 0");
+        assert_eq!(tidy("Read b.txt (limit 1) — 1 total lines\n\n```\n1|beta\n```"), "Read b.txt (limit 1) — 1 total lines\n\n1|beta");
+    }
+}

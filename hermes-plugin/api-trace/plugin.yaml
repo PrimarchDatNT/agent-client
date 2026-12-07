@@ -1,0 +1,12 @@
+name: api-trace
+version: 0.1.0
+description: "Writes every model API call (system prompt, new messages, response, usage, timing) and tool call of a session to plugin-data/api-trace/events.jsonl for agent-client."
+author: "agent-client"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - pre_api_request
+  - post_api_request
+  - api_request_error
+  - pre_tool_call
+  - post_tool_call

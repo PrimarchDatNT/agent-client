@@ -1,0 +1,23 @@
+[package]
+name = "agent-client"
+version = "0.1.0"
+edition = "2024"
+description = "A small native chat client for ACP agents (Hermes first), with the raw protocol traffic beside the chat"
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.16" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui-component = "=0.13.0"
+agent-client-protocol = { version = "5.6.1", features = ["process"] }
+async-channel = "2"
+futures = "0.3"
+serde_json = "1"
+anyhow = "1"
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+
+[features]
+# --shot: render the window headless into a PNG (no window opens); test-only GPUI APIs
+shot = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]
+
+[profile.release]
+debug = false

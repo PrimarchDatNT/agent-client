@@ -1,0 +1,218 @@
+//! agent-client: a small native chat client for ACP agents (Hermes first).
+//!
+//!   agent-client [--cwd DIR] [-- AGENT COMMAND...]            the chat window (default agent: hermes-acp)
+//!   agent-client --shot OUT.png [--replay TRACE]             (built with --features shot) the window rendered
+//!       headless into a PNG, no window opens: a recorded --trace replayed, else a made-up conversation
+//!   agent-client --probe PROMPT [--allow] [--trace FILE] [--cwd DIR] [-- AGENT COMMAND...]
+//!       no window: sends one prompt, prints every event as it comes, the raw JSON-RPC lines to FILE;
+//!       permission requests are cancelled unless --allow (then the first "allow once" option is taken);
+//!       the session's model API trace lines go to FILE too (direction `api`)
+//!   --no-api-trace: don't follow the model API trace that Hermes's api-trace plugin writes (hermes-plugin/)
+//!
+//! e.g. from the Mac, Hermes on the HP laptop: agent-client -- ssh hp hermes-acp
+
+mod acp;
+mod api;
+#[cfg(feature = "shot")]
+mod shot;
+mod style;
+mod thread;
+mod ui;
+
+use std::io::Write;
+use std::path::PathBuf;
+
+use agent_client_protocol::v1::schema::PermissionOptionKind;
+
+struct Args {
+    agent: Vec<String>,
+    cwd: PathBuf,
+    probe: Option<String>,
+    allow: bool,
+    trace: Option<PathBuf>,
+    shot: Option<PathBuf>,
+    replay: Option<PathBuf>,
+    api_trace: bool,
+}
+
+fn args() -> Args {
+    let mut a = Args {
+        agent: vec![],
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+        probe: None,
+        allow: false,
+        trace: None,
+        shot: None,
+        replay: None,
+        api_trace: true,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(s) = it.next() {
+        match s.as_str() {
+            "--" => a.agent.extend(it.by_ref()),
+            "--cwd" => a.cwd = it.next().map(PathBuf::from).unwrap_or(a.cwd),
+            "--probe" => a.probe = it.next(),
+            "--allow" => a.allow = true,
+            "--trace" => a.trace = it.next().map(PathBuf::from),
+            "--shot" => a.shot = it.next().map(PathBuf::from),
+            "--replay" => a.replay = it.next().map(PathBuf::from),
+            "--no-api-trace" => a.api_trace = false,
+            other => {
+                eprintln!("agent-client: unknown argument {other} (see the top of src/main.rs)");
+                std::process::exit(2);
+            }
+        }
+    }
+    if a.agent.is_empty() {
+        a.agent = vec!["hermes-acp".into()];
+    }
+    a
+}
+
+fn main() {
+    let a = args();
+    if let Some(prompt) = a.probe.clone() {
+        return probe(a, prompt);
+    }
+    if let Some(out) = a.shot.clone() {
+        #[cfg(feature = "shot")]
+        return shot::run(&out, a.replay.as_deref());
+        #[cfg(not(feature = "shot"))]
+        {
+            eprintln!("agent-client: --shot {} needs a build with --features shot", out.display());
+            std::process::exit(2);
+        }
+    }
+    gui(a);
+}
+
+fn gui(a: Args) {
+    use gpui::prelude::*;
+    use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+    use gpui_component::Root;
+
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    acp::spawn(a.agent.clone(), a.cwd.clone(), a.api_trace, ev_tx, cmd_rx);
+    let title = a.agent.join(" ");
+    let place = format!("{} · {}", api::host(&a.agent), a.cwd.display());
+    gpui_platform::application().run(move |cx| {
+        gpui_component::init(cx);
+        style::init(cx);
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // macOS: the traffic lights over the tree's header, as claude-sessions has them
+            titlebar: Some(TitlebarOptions {
+                title: Some("Agent client".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(13.), px(13.))),
+            }),
+            window_min_size: Some(size(px(760.), px(480.))),
+            ..Default::default()
+        };
+        cx.open_window(options, move |window, cx| {
+            let view = cx.new(|cx| ui::ChatView::new(title, place, thread::Thread::default(), api::ApiTrace::default(), vec![], Some((cmd_tx, ev_rx)), window, cx));
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .detach_and_log_err(cx);
+        cx.activate(true);
+    });
+}
+
+/// One prompt without a window: every event printed as it arrives.
+fn probe(a: Args, prompt: String) {
+    let (ev_tx, ev_rx) = async_channel::unbounded();
+    let (cmd_tx, cmd_rx) = async_channel::unbounded();
+    acp::spawn(a.agent.clone(), a.cwd.clone(), a.api_trace, ev_tx, cmd_rx);
+    let mut trace = a.trace.as_ref().map(|p| std::fs::File::create(p).expect("trace file"));
+    let mut thread = thread::Thread::default();
+    let mut api = api::ApiTrace::default();
+    let t0 = std::time::Instant::now();
+    let stamp = |t0: std::time::Instant| format!("{:6.2}s", t0.elapsed().as_secs_f32());
+    while let Ok(ev) = ev_rx.recv_blocking() {
+        match ev {
+            acp::Event::Trace(dir, line) => {
+                if let Some(f) = trace.as_mut() {
+                    let d = match dir {
+                        acp::Dir::Out => "out",
+                        acp::Dir::In => "in",
+                        acp::Dir::Err => "err",
+                    };
+                    let _ = writeln!(f, "{}\t{d}\t{line}", stamp(t0));
+                }
+            }
+            acp::Event::Ready { agent, session } => {
+                println!("{} ready: {agent}, session {session}", stamp(t0));
+                println!("{} > {prompt}", stamp(t0));
+                thread.push(thread::Entry::User(prompt.clone()));
+                let _ = cmd_tx.send_blocking(acp::Command::Prompt(prompt.clone()));
+            }
+            acp::Event::Update(u) => {
+                let kind = format!("{u:?}").split('(').next().unwrap_or("").to_string();
+                match thread.apply(u) {
+                    Some(c) => println!("{} {kind:<18} #{} {}", stamp(t0), c.index, short(&thread.entries[c.index])),
+                    None => println!("{} {kind}", stamp(t0)),
+                }
+            }
+            acp::Event::Permission { id, request } => {
+                let c = thread.ask(id, &request);
+                println!("{} PERMISSION        #{} {}", stamp(t0), c.index, short(&thread.entries[c.index]));
+                let pick = a
+                    .allow
+                    .then(|| request.options.iter().find(|o| o.kind == PermissionOptionKind::AllowOnce))
+                    .flatten()
+                    .map(|o| o.option_id.clone());
+                println!("{}   answer: {}", stamp(t0), pick.as_ref().map_or("cancel".to_string(), |o| o.to_string()));
+                let _ = cmd_tx.send_blocking(acp::Command::Permission(id, pick));
+            }
+            acp::Event::TurnEnded(why) => {
+                println!("{} turn ended: {why}", stamp(t0));
+                if let Some((used, size)) = thread.usage {
+                    println!("{} context: {used} / {size} tokens", stamp(t0));
+                }
+                println!("\n--- final entries ---");
+                for (i, e) in thread.entries.iter().enumerate() {
+                    println!("#{i} {e:#?}");
+                }
+                // the trace's last lines (the turn's end) can come after the prompt's result
+                let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < until {
+                    match ev_rx.try_recv() {
+                        Ok(acp::Event::Api(line)) => api_line(&mut trace, &mut api, stamp(t0), &line),
+                        Ok(_) => {}
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    }
+                }
+                println!("api trace: {} calls", api.calls());
+                break;
+            }
+            acp::Event::Closed(why) => {
+                println!("{} connection closed: {why}", stamp(t0));
+                std::process::exit(1);
+            }
+            acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
+        }
+    }
+}
+
+/// A model API trace line in probe mode: written to the trace file, folded in, its kind printed.
+fn api_line(trace: &mut Option<std::fs::File>, api: &mut api::ApiTrace, at: String, line: &str) {
+    if let Some(f) = trace.as_mut() {
+        let _ = writeln!(f, "{at}\tapi\t{line}");
+    }
+    api.apply(line);
+    let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+    println!("{at} api {:<10} {} ({} bytes)", api::str_of(&v, "ev"), api::str_of(&v, "req"), line.len());
+}
+
+fn short(e: &thread::Entry) -> String {
+    let s = match e {
+        thread::Entry::User(t) | thread::Entry::Agent(t) | thread::Entry::Thought(t) | thread::Entry::Notice(t) => t.clone(),
+        thread::Entry::Tool(t) => format!("[{:?} {:?}] {} | in: {} | out: {}", t.kind, t.status, t.title, t.input, t.output),
+        thread::Entry::Plan(p) => format!("plan: {} items", p.len()),
+        thread::Entry::Permission(p) => format!("{} {:?}", p.title, p.options.iter().map(|o| &o.1).collect::<Vec<_>>()),
+    };
+    let one: String = s.replace('\n', "⏎").chars().take(140).collect();
+    one
+}

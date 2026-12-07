@@ -1,0 +1,152 @@
+//! The agent connection: spawns the agent command (`hermes-acp`, or `ssh hp hermes-acp`), speaks ACP v1 over
+//! its stdio on a thread of its own, and talks to the UI through two channels. Every raw JSON-RPC line in both
+//! directions (and the agent's stderr) is passed on too, for the trace view.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::ConnectionTo;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ContentBlock, Implementation, InitializeRequest, NewSessionRequest, PermissionOptionId,
+    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+};
+use agent_client_protocol::{AcpAgent, Agent, LineDirection, Responder, V1};
+use async_channel::{Receiver, Sender};
+
+/// Which way a raw line went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    /// to the agent
+    Out,
+    /// from the agent
+    In,
+    /// the agent's stderr
+    Err,
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Trace(Dir, String),
+    /// initialized and a session is open
+    Ready { agent: String, session: String },
+    Update(SessionUpdate),
+    /// the agent asks before a tool call; answer with `Command::Permission(id, ..)`
+    Permission { id: u64, request: RequestPermissionRequest },
+    /// the prompt turn finished: its stop reason, or the error
+    TurnEnded(String),
+    /// the connection ended (the error, or "closed")
+    Closed(String),
+    /// a line of the model API trace (see `api.rs`)
+    Api(String),
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Prompt(String),
+    Cancel,
+    /// the chosen option, or None to cancel the request
+    Permission(u64, Option<PermissionOptionId>),
+}
+
+type Pending = Arc<Mutex<HashMap<u64, Responder<RequestPermissionResponse, V1>>>>;
+
+/// Starts the connection on its own thread; it runs until `commands` closes or the agent exits. With
+/// `api_trace`, the session's model API trace is followed too once the session is open.
+pub fn spawn(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) {
+    std::thread::Builder::new()
+        .name("acp".into())
+        .spawn(move || {
+            let end = match futures::executor::block_on(run(args, cwd, api_trace, events.clone(), commands)) {
+                Ok(()) => "closed".to_string(),
+                Err(e) => e.to_string(),
+            };
+            let _ = events.send_blocking(Event::Closed(end));
+        })
+        .expect("acp thread");
+}
+
+async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) -> anyhow::Result<()> {
+    let tx = events.clone();
+    let follow = api_trace.then(|| args.clone());
+    let agent = AcpAgent::from_args(args)?.with_debug(move |line: &str, dir: LineDirection| {
+        let dir = match dir {
+            LineDirection::Stdin => Dir::Out,
+            LineDirection::Stdout => Dir::In,
+            LineDirection::Stderr => Dir::Err,
+        };
+        let _ = tx.try_send(Event::Trace(dir, line.to_string()));
+    });
+    let pending: Pending = Arc::default();
+    let next_id = Arc::new(AtomicU64::new(1));
+
+    let (on_update, on_permission, waiting) = (events.clone(), events.clone(), pending.clone());
+    agent_client_protocol::Client
+        .v1()
+        .on_receive_notification(
+            async move |n: SessionNotification, _cx| {
+                let _ = on_update.send(Event::Update(n.update)).await;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .on_receive_request(
+            // runs inside the dispatch loop: park the responder and return, the UI answers later
+            async move |request: RequestPermissionRequest, responder, _cx| {
+                let id = next_id.fetch_add(1, Ordering::Relaxed);
+                waiting.lock().unwrap().insert(id, responder);
+                let _ = on_permission.send(Event::Permission { id, request }).await;
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+            let init = cx
+                .send_request(
+                    InitializeRequest::new(ProtocolVersion::V1)
+                        .client_info(Implementation::new("agent-client", env!("CARGO_PKG_VERSION"))),
+                )
+                .block_task()
+                .await?;
+            let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?.session_id;
+            let agent = init.agent_info.map(|a| a.name).unwrap_or_else(|| "agent".into());
+            if let Some(args) = &follow {
+                crate::api::follow(args, &session.to_string(), events.clone());
+            }
+            let _ = events.send(Event::Ready { agent, session: session.to_string() }).await;
+
+            while let Ok(cmd) = commands.recv().await {
+                match cmd {
+                    Command::Prompt(text) => {
+                        let (cx2, sid, ev) = (cx.clone(), session.clone(), events.clone());
+                        // a task of its own, so cancel and permission answers get through while the turn runs
+                        cx.spawn(async move {
+                            let prompt = PromptRequest::new(sid, vec![ContentBlock::Text(TextContent::new(text))]);
+                            let end = match cx2.send_request(prompt).block_task().await {
+                                Ok(r) => format!("{:?}", r.stop_reason),
+                                Err(e) => format!("error: {e}"),
+                            };
+                            let _ = ev.send(Event::TurnEnded(end)).await;
+                            Ok(())
+                        })?;
+                    }
+                    Command::Cancel => cx.send_notification(CancelNotification::new(session.clone()))?,
+                    Command::Permission(id, choice) => {
+                        if let Some(responder) = pending.lock().unwrap().remove(&id) {
+                            let outcome = match choice {
+                                Some(option) => RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(option)),
+                                None => RequestPermissionOutcome::Cancelled,
+                            };
+                            responder.respond(RequestPermissionResponse::new(outcome))?;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .await?;
+    Ok(())
+}

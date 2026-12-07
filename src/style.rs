@@ -1,0 +1,113 @@
+//! The look of claude-sessions (its src/theme.rs, the file manager's dark palette): the same colors, Google Sans
+//! Medium for the interface and RobotoMono Nerd Font for the chat and code, so the two apps look like one.
+
+use gpui::{App, Global, Hsla, SharedString, px, rgb};
+use gpui_component::{Theme, ThemeMode};
+
+pub const BG_TITLE: u32 = 0x1b1b1c;
+pub const BG_SIDE: u32 = 0x19191a;
+#[allow(dead_code)]
+pub const BG_MAIN: u32 = 0x1f1f20;
+pub const BG_INPUT: u32 = 0x262628;
+pub const BG_MENU: u32 = 0x252527;
+pub const BORDER: u32 = 0x2c2c2e;
+pub const BORDER_INPUT: u32 = 0x3a3a3d;
+pub const FG: u32 = 0xd4d4d4;
+pub const FG_STRONG: u32 = 0xf2f2f2;
+pub const FG_MUTED: u32 = 0xa0a0a0;
+pub const FG_DIM: u32 = 0x8c8c8c;
+pub const HEADER: u32 = 0xb8b8b8;
+pub const GUIDE: u32 = 0x56565c;
+pub const SEL_OFF: u32 = 0x37373d;
+pub const DANGER: u32 = 0xf28b82;
+pub const ACCENT: u32 = 0x41c77c;
+pub const WAIT: u32 = 0xe8b33c;
+pub const WORK: u32 = 0x6aaef0;
+pub const TERM_BG: u32 = 0x161617;
+/// Claude Code's colors in a terminal: the bullet of a finished tool call, the "✻ Working…" line
+pub const TOOL_OK: u32 = 0x3fb27f;
+pub const SPIN: u32 = 0xe0896b;
+
+pub fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+pub fn ca(hex: u32, alpha: f32) -> Hsla {
+    let mut h = c(hex);
+    h.a = alpha;
+    h
+}
+
+/// The two families in use: claude-sessions' when installed, else the system's.
+#[derive(Clone)]
+pub struct Fonts {
+    pub ui: SharedString,
+    pub mono: SharedString,
+}
+
+impl Global for Fonts {}
+
+pub fn fonts(cx: &App) -> Fonts {
+    cx.global::<Fonts>().clone()
+}
+
+/// Picks the fonts and puts the palette into gpui-component's theme (its text inputs and markdown use it).
+pub fn init(cx: &mut App) {
+    let names = cx.text_system().all_font_names();
+    let pick = |wanted: &[&str]| -> SharedString {
+        wanted.iter().find(|w| names.iter().any(|n| n == *w)).map(|w| SharedString::from(w.to_string())).unwrap_or_else(|| wanted.last().unwrap().to_string().into())
+    };
+    let fonts = if cfg!(target_os = "macos") {
+        Fonts { ui: pick(&["Google Sans", ".SystemUIFont"]), mono: pick(&["RobotoMono Nerd Font", "SF Mono", "Menlo"]) }
+    } else {
+        Fonts { ui: pick(&["Google Sans", "Noto Sans", "DejaVu Sans"]), mono: pick(&["RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]) }
+    };
+    Theme::change(ThemeMode::Dark, None, cx);
+    let t = Theme::global_mut(cx);
+    t.font_family = fonts.ui.clone();
+    t.font_size = px(13.5);
+    t.mono_font_family = fonts.mono.clone();
+    t.mono_font_size = px(13.);
+    t.radius = px(6.);
+    t.radius_lg = px(8.);
+    t.shadow = false;
+    let colors = &mut t.colors;
+    colors.background = c(TERM_BG);
+    colors.foreground = c(FG);
+    colors.border = c(BORDER);
+    colors.input = c(BORDER_INPUT);
+    colors.ring = ca(ACCENT, 0.6);
+    colors.caret = c(FG_STRONG);
+    colors.selection = ca(ACCENT, 0.35);
+    colors.muted = c(BG_INPUT);
+    colors.muted_foreground = c(FG_DIM);
+    colors.secondary = c(BG_INPUT);
+    colors.secondary_hover = c(SEL_OFF);
+    colors.secondary_active = c(SEL_OFF);
+    colors.secondary_foreground = c(FG);
+    colors.accent = c(SEL_OFF);
+    colors.accent_foreground = c(FG_STRONG);
+    colors.primary = c(ACCENT);
+    colors.primary_hover = c(ACCENT);
+    colors.primary_foreground = c(TERM_BG);
+    colors.link = c(ACCENT);
+    colors.link_hover = c(ACCENT);
+    colors.danger = c(DANGER);
+    colors.warning = c(WAIT);
+    colors.success = c(ACCENT);
+    colors.info = c(WORK);
+    colors.popover = c(BG_MENU);
+    colors.popover_foreground = c(FG);
+    colors.scrollbar = gpui::transparent_black();
+    colors.scrollbar_thumb = ca(0xffffff, 0.12);
+    colors.scrollbar_thumb_hover = ca(0xffffff, 0.2);
+    colors.list = c(BG_SIDE);
+    colors.list_hover = ca(0xffffff, 0.04);
+    colors.title_bar = c(BG_TITLE);
+    colors.title_bar_border = c(BORDER);
+    colors.status_bar = c(BG_TITLE);
+    colors.status_bar_border = c(BORDER);
+    colors.drag_border = c(BORDER);
+    colors.window_border = c(BORDER);
+    cx.set_global(fonts);
+}
