@@ -1,5 +1,10 @@
 //! The look of claude-sessions (its src/theme.rs, the file manager's dark palette): the same colors, Google Sans
-//! Medium for the interface and RobotoMono Nerd Font for the chat and code, so the two apps look like one.
+//! Medium for the interface and RobotoMono Nerd Font Medium for the chat, its input and code, so the two apps look
+//! like one.
+//!
+//! On Linux GPUI loads every face at its default weight (cosmic-text `get_font(id, Weight::NORMAL)`), so the
+//! variable Google Sans would draw Regular whatever weight is asked: there the static instances come first
+//! ("Google Sans Static", e.g. ~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf).
 
 use gpui::{App, Global, Hsla, SharedString, px, rgb};
 use gpui_component::{Theme, ThemeMode};
@@ -60,7 +65,10 @@ pub fn init(cx: &mut App) {
     let fonts = if cfg!(target_os = "macos") {
         Fonts { ui: pick(&["Google Sans", ".SystemUIFont"]), mono: pick(&["RobotoMono Nerd Font", "SF Mono", "Menlo"]) }
     } else {
-        Fonts { ui: pick(&["Google Sans", "Noto Sans", "DejaVu Sans"]), mono: pick(&["RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]) }
+        Fonts {
+            ui: pick(&["Google Sans Static", "Google Sans", "Noto Sans", "DejaVu Sans"]),
+            mono: pick(&["RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]),
+        }
     };
     Theme::change(ThemeMode::Dark, None, cx);
     let t = Theme::global_mut(cx);
@@ -109,5 +117,8 @@ pub fn init(cx: &mut App) {
     colors.status_bar_border = c(BORDER);
     colors.drag_border = c(BORDER);
     colors.window_border = c(BORDER);
+    // the Base theme the text views draw from (code blocks and inline code take its mono family) is rebuilt
+    // from this one only on change/update: without this they kept the stock mono (Menlo on the Mac)
+    Theme::sync_base(cx);
     cx.set_global(fonts);
 }

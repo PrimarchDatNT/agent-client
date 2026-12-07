@@ -1,7 +1,8 @@
 //! `--shot OUT.png [--replay TRACE]`: the window rendered headless (GPUI's test-support renderer, no window
 //! on screen) into a PNG. TRACE is a file `--probe --trace` wrote: its session updates and permission
 //! requests are applied in order, its lines fill the traffic pane, its `api` lines the API pane. Without it,
-//! a made-up conversation.
+//! a made-up conversation. Env: SHOT_ACP / SHOT_PLAIN pick the inspector (traffic / none), SHOT_RUNNING draws
+//! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window.
 
 use std::path::Path;
 
@@ -27,6 +28,10 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     });
     let win = cx
         .open_window(size(px(1440.), px(900.)), move |window, cx| {
+            if std::env::var_os("SHOT_FONTS").is_some() {
+                let view = cx.new(|_| FontTest);
+                return cx.new(|cx| Root::new(view, window, cx));
+            }
             let view = cx.new(|cx| {
                 let mut v = ChatView::new("hermes-agent".into(), "hp · /tmp/acp-probe".into(), thread, api, trace, None, window, cx);
                 v.expand_for_shot();
@@ -46,6 +51,37 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     }
     cx.capture_screenshot(win.into()).expect("capture").save(out).expect("png");
     println!("{}", out.display());
+}
+
+/// `SHOT_FONTS=1`: the interface and mono families at 400 / 500 / 700, one 60 px band each, to check the weight
+/// really changes (GPUI on Linux draws a variable font at its default weight whatever is asked).
+struct FontTest;
+
+impl gpui::Render for FontTest {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{FontWeight, ParentElement as _, Styled as _, div};
+        let f = crate::style::fonts(cx).clone();
+        let mut col = div().size_full().bg(gpui::white()).text_color(gpui::black()).text_size(px(22.));
+        for fam in [f.ui.clone(), f.mono.clone()] {
+            for w in [FontWeight::NORMAL, FontWeight::MEDIUM, FontWeight::BOLD] {
+                col = col.child(
+                    div().h(px(60.)).px(px(20.)).font_family(fam.clone()).font_weight(w).child(format!(
+                        "{fam} {} Hamburgefonstiv 0123456789 sessions chat ⠋⠙⠹",
+                        w.0 as u32
+                    )),
+                );
+            }
+        }
+        // markdown in the chat's mono Medium: body, inline code, a highlighted and a plain code block
+        col.child(
+            div().px(px(20.)).font_family(f.mono.clone()).font_weight(FontWeight::MEDIUM).text_size(px(13.)).child(
+                gpui_component::text::TextView::markdown(
+                    "font-test-md",
+                    "Body text with `inline_code` here.\n\n```python\nrow.setdefault(\"mine\", False)\n```\n\n```\nrow.setdefault(\"mine\", False)\n```",
+                ),
+            ),
+        )
+    }
 }
 
 fn replayed(text: &str) -> (Thread, ApiTrace, Vec<TraceLine>) {

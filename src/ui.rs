@@ -1,7 +1,7 @@
 //! The window, laid out and colored as claude-sessions is: on the left the tree (the session as a card with
 //! its model, context and buttons, then the model API calls of each turn, then the protocol traffic), in the
 //! middle the chat drawn the way Claude Code draws itself in a terminal (`>` prompts on a band, `●` replies,
-//! tool lines with their `⎿` output, `✻ Working…` while a turn runs), on the right an inspector for the call or
+//! tool lines with their `⎿` output, a braille spinner and `Working…` while a turn runs), on the right an inspector for the call or
 //! the traffic picked in the tree, and a status bar along the bottom.
 
 use std::collections::HashSet;
@@ -29,6 +29,11 @@ const LINE_X: f32 = 18.0;
 const ROW_X: f32 = 32.0;
 const CALL_H: f32 = 50.0;
 const SESSION_H: f32 = 56.0;
+/// The spinner while waiting for the agent: cli-spinners' "dots", a frame every 80 ms. Each frame is drawn as
+/// the braille cell it names (`spinner_el`), not as text: fonts disagree on braille (RobotoMono Nerd Font has
+/// square dots on the HP, none on the Mac, where Apple Braille's are tiny).
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+const SPIN_MS: u64 = 80;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -170,10 +175,10 @@ impl ChatView {
         }
         self.state = State::Running;
         self.turn_started = Some(Instant::now());
-        // the spinner and the seconds of "✻ Working…"
+        // the spinner frames and the seconds of "Working…"
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(250)).await;
+                cx.background_executor().timer(Duration::from_millis(SPIN_MS)).await;
                 let going = this.update(cx, |this, cx| {
                     cx.notify();
                     this.state == State::Running
@@ -261,6 +266,11 @@ impl ChatView {
         cx.notify();
     }
 
+    /// The spinner's frame now (the same one everywhere it shows).
+    fn spinner(&self) -> char {
+        SPINNER[(self.started.elapsed().as_millis() / SPIN_MS as u128) as usize % SPINNER.len()]
+    }
+
     fn tree_at_bottom(&self) -> bool {
         -self.tree_scroll.offset().y >= self.tree_scroll.max_offset().y - px(8.)
     }
@@ -294,6 +304,12 @@ impl ChatView {
         } else {
             Inspect::Call(first_call.unwrap())
         };
+        // SHOT_RUNNING=1: mid-turn, 7 s in, with the last API call still waiting
+        if std::env::var_os("SHOT_RUNNING").is_some() {
+            self.state = State::Running;
+            self.turn_started = Instant::now().checked_sub(Duration::from_secs(7));
+            self.api.apply(r#"{"v":1,"ev":"api_req","sid":"s","turn":"t","req":"t:api:9","model":"shot","n":9}"#);
+        }
     }
 
     fn toggle(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -512,11 +528,11 @@ impl ChatView {
 
     fn call_row(&self, ix: usize, s: crate::api::CallSummary, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.inspect == Inspect::Call(ix);
-        let (glyph, color) = match s.state {
-            CallState::Waiting => ("…", WAIT),
-            CallState::Done if s.runs.iter().any(|r| r.ok == Some(false)) => ("!", WAIT),
-            CallState::Done => ("✓", ACCENT),
-            CallState::Failed => ("✗", DANGER),
+        let icon = match s.state {
+            CallState::Waiting => icon_frame(spinner_el(self.spinner(), 3., WAIT), WAIT, 26.),
+            CallState::Done if s.runs.iter().any(|r| r.ok == Some(false)) => icon_box("!", WAIT, 26.),
+            CallState::Done => icon_box("✓", ACCENT, 26.),
+            CallState::Failed => icon_box("✗", DANGER, 26.),
         };
         // one tool: its name and command; more: their names
         let (what, brief) = if s.runs.len() == 1 {
@@ -534,7 +550,7 @@ impl ChatView {
         };
         let right = if s.state == CallState::Failed { String::new() } else { s.timing.split(" · ").next().unwrap_or("").to_string() };
         tree_row(SharedString::from(format!("call-{ix}")), CALL_H, selected, last)
-            .child(icon_box(glyph, color, 26.))
+            .child(icon)
             .child(
                 v_flex()
                     .flex_1()
@@ -572,19 +588,24 @@ impl ChatView {
         if let Some((used, size)) = self.thread.usage {
             footer.push(format!("ctx {}k ({}%)", (used + 500) / 1000, if size == 0 { 0 } else { used * 100 / size }));
         }
-        let working = self.turn_started.map(|t| {
-            let secs = t.elapsed().as_secs_f32();
-            let frames = ["✻", "✶", "✳", "✢", "·", "✢", "✳", "✶"];
-            (frames[(secs * 4.) as usize % frames.len()], secs as u64)
-        });
+        let working = self.turn_started.map(|t| (self.spinner(), t.elapsed().as_secs()));
         v_flex()
             .size_full()
             .bg(c(TERM_BG))
             .font_family(fonts.mono.clone())
+            .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.))
             .child(div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(16.)).child(chat))
-            .when_some(working, |d, (glyph, secs)| {
-                d.child(h_flex().px(px(22.)).pb(px(8.)).gap(px(8.)).text_color(c(SPIN)).child(glyph).child(format!("Working… ({secs}s · esc to interrupt)")))
+            .when_some(working, |d, (frame, secs)| {
+                d.child(
+                    h_flex()
+                        .px(px(22.))
+                        .pb(px(8.))
+                        .gap(px(10.))
+                        .text_color(c(SPIN))
+                        .child(spinner_el(frame, 3., SPIN))
+                        .child(format!("Working… ({secs}s · esc to interrupt)")),
+                )
             })
             .child(
                 h_flex()
@@ -845,6 +866,11 @@ fn turn_row(n: usize, user: &str, last: bool) -> AnyElement {
 
 /// A square icon: a glyph in a color on a faint fill of it.
 fn icon_box(glyph: &str, color: u32, size: f32) -> Div {
+    icon_frame(glyph.to_string(), color, size)
+}
+
+/// `icon_box` around any element.
+fn icon_frame(inner: impl IntoElement, color: u32, size: f32) -> Div {
     div()
         .flex_none()
         .size(px(size))
@@ -858,7 +884,20 @@ fn icon_box(glyph: &str, color: u32, size: f32) -> Div {
         .text_size(px(size * 0.42))
         .font_weight(FontWeight::BOLD)
         .text_color(c(color))
-        .child(glyph.to_string())
+        .child(inner)
+}
+
+/// A braille character's cell drawn as dots (the spinner's frames use dots 1–6: 1–3 down the left column, 4–6
+/// down the right; dot n is bit n−1 of the code point past U+2800).
+fn spinner_el(frame: char, dot: f32, color: u32) -> Div {
+    let bits = (frame as u32).wrapping_sub(0x2800);
+    let gap = dot * 0.5;
+    let col = |first: u32| {
+        v_flex().gap(px(gap)).children((first..first + 3).map(|n| {
+            div().size(px(dot)).rounded_full().when(bits >> (n - 1) & 1 == 1, |d| d.bg(c(color)))
+        }))
+    };
+    h_flex().flex_none().gap(px(gap)).child(col(1)).child(col(4))
 }
 
 /// claude-sessions' status pill: text in its color on a faint fill, in a rounded border.
@@ -969,10 +1008,10 @@ fn gutter(mark: impl IntoElement, body: impl IntoElement) -> Div {
 }
 
 fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
-    let (entry, open) = {
+    let (entry, open, spin) = {
         let this = view.read(cx);
         let Some(e) = this.thread.entries.get(ix) else { return div().into_any_element() };
-        (e.clone(), this.open.contains(&ix))
+        (e.clone(), this.open.contains(&ix), this.spinner())
     };
     let toggle = {
         let view = view.clone();
@@ -1006,10 +1045,10 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         }
         Entry::Tool(tool) => {
             let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
-            let bullet = match tool.status {
-                ToolCallStatus::Completed => TOOL_OK,
-                ToolCallStatus::Failed => DANGER,
-                _ => FG_DIM,
+            let mark = match tool.status {
+                ToolCallStatus::Completed => div().text_color(c(TOOL_OK)).child("●"),
+                ToolCallStatus::Failed => div().text_color(c(DANGER)).child("●"),
+                _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3., SPIN)),
             };
             let (name, arg) = tool_head(&tool);
             let output = tidy(&tool.output);
@@ -1027,7 +1066,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                 .w_full()
                 .gap(px(2.))
                 .child(gutter(
-                    div().text_color(c(bullet)).child("●"),
+                    mark,
                     h_flex()
                         .id(SharedString::from(format!("tool-{ix}")))
                         .cursor_pointer()

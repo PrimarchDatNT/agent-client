@@ -16,7 +16,11 @@ tools that ran. The raw ACP traffic is there too.
 - **Right, the inspector:** opens for the call (or the traffic) picked in the tree.
 
 The look (palette, fonts, tree) is the one of [claude-sessions](https://github.com/PrimarchDatNT/claude-sessions):
-Google Sans and RobotoMono Nerd Font when installed, the system fonts otherwise.
+Google Sans Medium for the interface and RobotoMono Nerd Font Medium for the chat, its input and code when
+installed, the system fonts otherwise. GPUI on Linux draws a variable font at its default weight, so there the
+static instances come first: install them as the family "Google Sans Static" (e.g.
+`~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf`). While the agent works, a braille spinner
+(`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on.
 
 ## Build
 
