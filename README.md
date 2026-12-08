@@ -9,13 +9,14 @@ tools that ran. The raw ACP traffic is there too.
 
 ![agent-client: the session and its API calls on the left, the chat, one call opened on the right](docs/screenshot.png)
 
-- **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens,
-  the pickers below), then its model API calls turn by turn, then its protocol traffic. A click on a section's
+- **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
+  then its model API calls turn by turn, then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
   whole tree.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
-  line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Its other tab is
-  the session's **trajectory** (below).
+  line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
+  prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
+  (below). Its other tab is the session's **trajectory** (below).
 - **Right, the inspector:** opens for the call (or the traffic) picked in the tree, or the record picked in the
   trajectory, on tabs.
 
@@ -52,13 +53,15 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
   `AGENT_CLIENT_REMOTE`). So a session goes on while the laptop sleeps or the network drops. The window connects
   again every 2 s and catches up from the last event it has.
 - "Close session" ends a session and its agent process. A running turn asks for a second click first.
-- The card's pickers, between turns:
-  - **Effort, Model and Edits** are the session's own options, as the agent lists them (ACP
-    `session/set_config_option`). Hermes offers `default` only while no effort level is set.
-  - **Compact** is Hermes's automatic compaction: Off, or the share of the context window at which it sums up
-    the conversation. The bar's mark shows where that falls. Under a 512k window Hermes never compacts below 75%.
-    This is Hermes's config on the agent's machine (`hermes config set compression.*`, run by the service beside
-    the agent command), so it holds for every session there. "Compact now" sends `/compress`.
+- The prompt box's bottom row, as Zed's composer has it (each opens a menu above it; Esc or a click elsewhere
+  closes it):
+  - **Model, effort and edits** on the left are the session's own options, as the agent lists them (ACP
+    `session/set_config_option`), picked between turns. Hermes offers `default` effort only while no level is set.
+  - **The context** on the right: used / window once the agent reports it (after the first turn), and **compact**,
+    Hermes's automatic compaction: Off, or the share of the window at which it sums up the conversation. The
+    bar's mark shows where that falls. Under a 512k window Hermes never compacts below 75%. This is Hermes's
+    config on the agent's machine (`hermes config set compression.*`, run by the service beside the agent
+    command), so it holds for every session there. "Compact now" in that menu sends `/compress`.
   - A service from an older build can't set these. It is replaced when it restarts.
 - The logs are in memory. A service that ends (killed, machine restarted) takes its sessions with it, and Hermes
   keeps the conversations.
