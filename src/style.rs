@@ -121,4 +121,5 @@ pub fn init(cx: &mut App) {
     // from this one only on change/update: without this they kept the stock mono (Menlo on the Mac)
     Theme::sync_base(cx);
     cx.set_global(fonts);
+    cx.set_global(crate::icons::Icons::new());
 }

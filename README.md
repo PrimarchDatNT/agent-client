@@ -22,6 +22,13 @@ static instances come first: install them as the family "Google Sans Static" (e.
 `~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf`). While the agent works, a braille spinner
 (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on.
 
+Icons are Papirus, from the installed theme (Papirus-Dark first). The session's is picked by claude-sessions'
+rules: the project type of its folder, then words of its title (or first prompt), then the folder's place. The
+client reads `~/.config/claude-sessions/icons.toml` when it exists (never writes it, reloads it when saved), and
+the same defaults otherwise (`src/icons.toml`). The folder is looked at on the agent's machine, over its ssh when
+remote. An API call shows its tool's icon (terminal, file, web…), the answer a chat icon, a failed call an error
+icon, and a dot marks a call one of whose tools failed. Without Papirus the glyph icons stay.
+
 ## Build
 
 A recent stable Rust (1.88 or newer), then:
@@ -90,6 +97,7 @@ The follower stops when the client exits.
 | `src/api.rs` | the API trace: following it and folding it into calls |
 | `src/ui.rs` | the window |
 | `src/style.rs` | palette and fonts |
+| `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |
 | `src/shot.rs` | the headless render |
 
 ## License

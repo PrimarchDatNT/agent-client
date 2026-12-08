@@ -33,7 +33,10 @@ pub fn run(out: &Path, replay: Option<&Path>) {
                 return cx.new(|cx| Root::new(view, window, cx));
             }
             let view = cx.new(|cx| {
-                let mut v = ChatView::new("hermes-agent".into(), "hp · /tmp/acp-probe".into(), thread, api, trace, None, window, cx);
+                let mut v = ChatView::new("hermes-agent".into(), "hp · ~/gp-creative".into(), thread, api, trace, None, window, cx);
+                // a Python project in git: the session's icon by claude-sessions' rules
+                let entries = ["pyproject.toml", ".git", "gpc.py"].map(String::from).into_iter().collect();
+                v.set_folder("/home/datnt/gp-creative", crate::icons::Folder { home: "/home/datnt".into(), entries });
                 v.expand_for_shot();
                 v
             });

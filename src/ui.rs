@@ -12,8 +12,9 @@ use async_channel::{Receiver, Sender};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    ScrollHandle, SharedString, Stateful, Subscription, Window, div, list, px,
+    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, Window, div, img, list, px,
 };
+use std::sync::Arc;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
@@ -89,6 +90,9 @@ pub struct ChatView {
     agent: String,
     /// where the agent runs: "hp · /tmp/acp-probe"
     place: String,
+    /// the session's folder on the agent's machine, and what is in it once listed (for its icon)
+    cwd: String,
+    folder: Option<crate::icons::Folder>,
     session: String,
     turn_started: Option<Instant>,
     started: Instant,
@@ -160,11 +164,34 @@ impl ChatView {
             state,
             agent: title,
             place,
+            cwd: String::new(),
+            folder: None,
             session: String::new(),
             turn_started: None,
             started: Instant::now(),
             _subs: vec![sub],
         }
+    }
+
+    /// The session's folder, for its icon: listed in the background, through the agent's ssh when remote.
+    pub fn locate(&mut self, cwd: String, agent: Vec<String>, cx: &mut Context<Self>) {
+        self.cwd = cwd.clone();
+        let listing = cx.background_executor().spawn(async move { crate::icons::Folder::list(&agent, &cwd) });
+        cx.spawn(async move |this, cx| {
+            let folder = listing.await;
+            let _ = this.update(cx, |this, cx| {
+                this.folder = folder;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// A folder as `locate` would have found it, for screenshots.
+    #[allow(dead_code)]
+    pub fn set_folder(&mut self, cwd: &str, folder: crate::icons::Folder) {
+        self.cwd = cwd.to_string();
+        self.folder = Some(folder);
     }
 
     fn send(&mut self, text: String, cx: &mut Context<Self>) {
@@ -304,11 +331,29 @@ impl ChatView {
         } else {
             Inspect::Call(first_call.unwrap())
         };
-        // SHOT_RUNNING=1: mid-turn, 7 s in, with the last API call still waiting
+        // SHOT_RUNNING=1: mid-turn, 7 s in, a few API calls done and the last one still waiting
         if std::env::var_os("SHOT_RUNNING").is_some() {
             self.state = State::Running;
             self.turn_started = Instant::now().checked_sub(Duration::from_secs(7));
-            self.api.apply(r#"{"v":1,"ev":"api_req","sid":"s","turn":"t","req":"t:api:9","model":"shot","n":9}"#);
+            for line in [
+                r#"{"ev":"api_req","req":"t:api:1","model":"shot","n":1}"#,
+                r#"{"ev":"tool_start","req":"t:api:1","id":"c1","name":"terminal","args":{"command":"cd ~/gp-creative && pytest -q"}}"#,
+                r#"{"ev":"api_res","req":"t:api:1","finish":"tool_calls","duration":2.1}"#,
+                r#"{"ev":"tool_end","req":"t:api:1","id":"c1","name":"terminal","status":"ok","ms":2310}"#,
+                r#"{"ev":"api_req","req":"t:api:2","model":"shot","n":2}"#,
+                r#"{"ev":"tool_start","req":"t:api:2","id":"c2","name":"read_file","args":{"path":"gpc.py"}}"#,
+                r#"{"ev":"api_res","req":"t:api:2","finish":"tool_calls","duration":1.4}"#,
+                r#"{"ev":"tool_end","req":"t:api:2","id":"c2","name":"read_file","status":"error","error":"no such file"}"#,
+                r#"{"ev":"api_req","req":"t:api:3","model":"shot","n":3}"#,
+                r#"{"ev":"tool_start","req":"t:api:3","id":"c3","name":"web_search","args":{"query":"pytest KeyError"}}"#,
+                r#"{"ev":"api_res","req":"t:api:3","finish":"tool_calls","duration":1.9}"#,
+                r#"{"ev":"tool_end","req":"t:api:3","id":"c3","name":"web_search","status":"ok","ms":800}"#,
+                r#"{"ev":"api_req","req":"t:api:4","model":"shot","n":4}"#,
+                r#"{"ev":"api_res","req":"t:api:4","finish":"stop","duration":3.2}"#,
+                r#"{"ev":"api_req","req":"t:api:5","model":"shot","n":5}"#,
+            ] {
+                self.api.apply(line);
+            }
         }
     }
 
@@ -413,7 +458,10 @@ impl ChatView {
             let selected = self.inspect == Inspect::Acp;
             col = col.child(
                 tree_row("acp-row", 44., selected, true)
-                    .child(icon_box("⇄", WORK, 26.))
+                    .child(match crate::icons::image("utilities-log-viewer", cx) {
+                        Some(i) => papirus(i, 26.),
+                        None => icon_box("⇄", WORK, 26.),
+                    })
                     .child(
                         v_flex()
                             .flex_1()
@@ -442,6 +490,10 @@ impl ChatView {
             State::Ready => (None, ACCENT),
         };
         let title = self.thread.title.clone().unwrap_or_else(|| if self.session.is_empty() { "Connecting…".into() } else { "New session".into() });
+        // the icon's topic words: the session's title, or its first prompt until Hermes names it
+        let topic_of = self.thread.title.clone().unwrap_or_else(|| {
+            self.thread.entries.iter().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }).unwrap_or_default()
+        });
         let (model, effort) = self.model();
         let prompts = self.thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
         let mut facts = vec![];
@@ -457,7 +509,10 @@ impl ChatView {
             .gap(px(12.))
             .pl(px(7.))
             .pr(px(10.))
-            .child(icon_box(">_", ACCENT, 34.))
+            .child(match crate::icons::session(&self.cwd, &topic_of, self.folder.as_ref(), cx) {
+                Some(i) => papirus(i, 34.),
+                None => icon_box(">_", ACCENT, 34.),
+            })
             .child(
                 v_flex()
                     .flex_1()
@@ -528,11 +583,16 @@ impl ChatView {
 
     fn call_row(&self, ix: usize, s: crate::api::CallSummary, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.inspect == Inspect::Call(ix);
-        let icon = match s.state {
-            CallState::Waiting => icon_frame(spinner_el(self.spinner(), 3., WAIT), WAIT, 26.),
-            CallState::Done if s.runs.iter().any(|r| r.ok == Some(false)) => icon_box("!", WAIT, 26.),
-            CallState::Done => icon_box("✓", ACCENT, 26.),
-            CallState::Failed => icon_box("✗", DANGER, 26.),
+        // the Papirus icon of its tool (or the answer, or an error), a dot when one of its tools failed
+        let tool_failed = s.runs.iter().any(|r| r.ok == Some(false));
+        let icon = match (s.state, crate::icons::image(call_icon(&s), cx)) {
+            (CallState::Waiting, _) => icon_frame(spinner_el(self.spinner(), 3., WAIT), WAIT, 26.),
+            (_, Some(i)) => papirus(i, 26.).relative().when(tool_failed && s.state == CallState::Done, |d| {
+                d.child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(10.)).rounded_full().bg(c(WAIT)).border_2().border_color(c(BG_SIDE)))
+            }),
+            (CallState::Done, None) if tool_failed => icon_box("!", WAIT, 26.),
+            (CallState::Done, None) => icon_box("✓", ACCENT, 26.),
+            (CallState::Failed, None) => icon_box("✗", DANGER, 26.),
         };
         // one tool: its name and command; more: their names
         let (what, brief) = if s.runs.len() == 1 {
@@ -862,6 +922,37 @@ fn turn_row(n: usize, user: &str, last: bool) -> AnyElement {
         .child(div().flex_none().text_size(px(11.)).text_color(c(HEADER)).child(format!("TURN {n}")))
         .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(first_line(user)))
         .into_any_element()
+}
+
+/// A Papirus icon, drawn at `size` px.
+fn papirus(image: Arc<RenderImage>, size: f32) -> Div {
+    div().flex_none().size(px(size)).child(img(ImageSource::Render(image)).size_full())
+}
+
+/// The Papirus icon of an API call: its first tool's, the answer's, or an error's.
+fn call_icon(s: &crate::api::CallSummary) -> &'static str {
+    if s.state == CallState::Failed {
+        return "dialog-error";
+    }
+    let Some(run) = s.runs.first() else { return "internet-chat" };
+    let name = run.name.to_ascii_lowercase();
+    match name.as_str() {
+        "terminal" | "process" | "shell" | "bash" => "utilities-terminal",
+        "execute_code" => "python",
+        "read_file" => "text-x-generic",
+        "write_file" | "patch" | "edit" => "accessories-text-editor",
+        "search_files" | "search" | "grep" | "glob" => "kfind",
+        "todo" => "org.gnome.Todo",
+        "memory" => "accessories-notes",
+        "delegate_task" => "network-workgroup",
+        "send_message" => "internet-mail",
+        "cronjob" => "preferences-system-time",
+        "clarify" => "dialog-question",
+        "text_to_speech" => "preferences-sound",
+        "vision_analyze" | "image_generate" => "multimedia-photo-viewer",
+        n if n.starts_with("web_") || n.starts_with("browser") => "internet-web-browser",
+        _ => "applications-utilities",
+    }
 }
 
 /// A square icon: a glyph in a color on a faint fill of it.

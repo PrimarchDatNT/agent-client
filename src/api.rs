@@ -440,7 +440,7 @@ pub fn host(agent: &[String]) -> String {
 }
 
 /// `ssh [options] HOST` of an agent command run through ssh, without the remote command.
-fn ssh_prefix(agent: &[String]) -> Option<Vec<String>> {
+pub(crate) fn ssh_prefix(agent: &[String]) -> Option<Vec<String>> {
     let name = std::path::Path::new(agent.first()?).file_name()?.to_str()?;
     if name != "ssh" {
         return None;

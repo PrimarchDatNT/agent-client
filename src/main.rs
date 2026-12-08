@@ -13,6 +13,7 @@
 
 mod acp;
 mod api;
+mod icons;
 #[cfg(feature = "shot")]
 mod shot;
 mod style;
@@ -96,6 +97,7 @@ fn gui(a: Args) {
     acp::spawn(a.agent.clone(), a.cwd.clone(), a.api_trace, ev_tx, cmd_rx);
     let title = a.agent.join(" ");
     let place = format!("{} · {}", api::host(&a.agent), a.cwd.display());
+    let (cwd, agent) = (a.cwd.display().to_string(), a.agent.clone());
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         style::init(cx);
@@ -112,7 +114,11 @@ fn gui(a: Args) {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| ui::ChatView::new(title, place, thread::Thread::default(), api::ApiTrace::default(), vec![], Some((cmd_tx, ev_rx)), window, cx));
+            let view = cx.new(|cx| {
+                let mut v = ui::ChatView::new(title, place, thread::Thread::default(), api::ApiTrace::default(), vec![], Some((cmd_tx, ev_rx)), window, cx);
+                v.locate(cwd, agent, cx);
+                v
+            });
             cx.new(|cx| Root::new(view, window, cx))
         })
         .detach_and_log_err(cx);
