@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 
 use async_channel::Sender;
 use serde_json::Value;
@@ -16,6 +16,9 @@ use crate::thread::Change;
 pub struct Turn {
     pub user: String,
     pub answer: Option<String>,
+    /// when it started and ended, seconds since the epoch (the lines' `t`)
+    pub start: Option<f64>,
+    pub end: Option<f64>,
 }
 
 pub struct Call {
@@ -33,6 +36,8 @@ pub struct Run {
     pub id: String,
     pub name: String,
     pub args: Value,
+    /// the `tool_start` line's `t`
+    pub start: Option<f64>,
     /// the `tool_end` line: status, ms, result
     pub end: Option<Value>,
 }
@@ -55,11 +60,12 @@ impl ApiTrace {
         let v: Value = serde_json::from_str(line).ok()?;
         let req = str_of(&v, "req");
         match v.get("ev")?.as_str()? {
-            "turn_start" => Some(self.push(Item::Turn(Turn { user: content_text(&v["user"]), answer: None }))),
+            "turn_start" => Some(self.push(Item::Turn(Turn { user: content_text(&v["user"]), answer: None, start: v["t"].as_f64(), end: None }))),
             "turn_end" => {
                 let i = self.items.iter().rposition(|i| matches!(i, Item::Turn(_)))?;
                 if let Item::Turn(t) = &mut self.items[i] {
                     t.answer = Some(content_text(&v["answer"]));
+                    t.end = v["t"].as_f64();
                 }
                 Some(Change { index: i, new: false })
             }
@@ -83,7 +89,7 @@ impl ApiTrace {
             "tool_start" => {
                 let i = self.call_of(&req)?;
                 if let Item::Call(c) = &mut self.items[i] {
-                    c.runs.push(Run { id: str_of(&v, "id"), name: str_of(&v, "name"), args: v["args"].clone(), end: None });
+                    c.runs.push(Run { id: str_of(&v, "id"), name: str_of(&v, "name"), args: v["args"].clone(), start: v["t"].as_f64(), end: None });
                 }
                 Some(Change { index: i, new: false })
             }
@@ -133,7 +139,7 @@ pub struct Section {
 }
 
 impl Section {
-    fn new(style: Style, title: impl Into<String>, body: impl Into<String>, lines: usize) -> Self {
+    pub fn new(style: Style, title: impl Into<String>, body: impl Into<String>, lines: usize) -> Self {
         Section { title: title.into(), body: body.into(), style, lines }
     }
 }
@@ -200,7 +206,19 @@ impl ApiTrace {
     }
 
     /// An opened call: what was sent (only what is new since the last request), what came back, the tools run.
+    #[cfg(test)]
     pub fn sections(&self, c: &Call) -> Vec<Section> {
+        let mut out = self.request_sections(c);
+        out.extend(self.response_sections(c));
+        if !c.runs.is_empty() {
+            out.push(Section::new(Style::Heading, format!("TOOLS RUN · {}", c.runs.len()), "", 0));
+        }
+        out.extend(c.runs.iter().map(run_section));
+        out
+    }
+
+    /// What a call sent: the messages new since the request before it, and the tools it offered.
+    pub fn request_sections(&self, c: &Call) -> Vec<Section> {
         use Style::*;
         let r = &c.request;
         let new = r["new"].as_array().map(Vec::as_slice).unwrap_or(&[]);
@@ -251,6 +269,13 @@ impl ApiTrace {
             let names: Vec<&str> = names.iter().filter_map(Value::as_str).collect();
             out.push(Section::new(Prose, format!("tools offered · {}", names.len()), names.join(", "), 4));
         }
+        out
+    }
+
+    /// What came back: the response's reasoning, text and tool calls, or the error.
+    pub fn response_sections(&self, c: &Call) -> Vec<Section> {
+        use Style::*;
+        let mut out = vec![];
         if let Some(res) = &c.response {
             let usage = &res["usage"];
             out.push(Section::new(
@@ -270,26 +295,6 @@ impl ApiTrace {
             if let Some(calls) = res["tool_calls"].as_array().filter(|a| !a.is_empty()) {
                 let names: Vec<String> = calls.iter().map(call_name).collect();
                 out.push(Section::new(Prose, format!("tool calls · {}", names.join(", ")), "", 0));
-            }
-        }
-        if !c.runs.is_empty() {
-            out.push(Section::new(Heading, format!("TOOLS RUN · {}", c.runs.len()), "", 0));
-        }
-        for run in &c.runs {
-            let args = readable(&serde_json::to_string(&run.args).unwrap_or_default());
-            match &run.end {
-                Some(end) => {
-                    let ms = end["ms"].as_f64().map(|ms| format!(" · {:.1}s", ms / 1000.0)).unwrap_or_default();
-                    let result = content_text(&end["result"]);
-                    let mut body = format!("{args}\n──\n{}", readable(&result));
-                    let error = content_text(&end["error"]);
-                    if !error.is_empty() {
-                        body.push_str(&format!("\n{} {error}", str_of(end, "error_type")));
-                    }
-                    let style = if end["status"] == "ok" { Mono } else { Error };
-                    out.push(Section::new(style, format!("{} · {}{ms}", run.name, str_of(end, "status")), body, 16));
-                }
-                None => out.push(Section::new(Mono, format!("{} · running", run.name), args, 16)),
             }
         }
         if let Some(err) = &c.error {
@@ -313,12 +318,31 @@ impl ApiTrace {
     }
 }
 
-fn call_name(tc: &Value) -> String {
+/// A tool run: its arguments, then its result (or error) once it ended.
+pub fn run_section(run: &Run) -> Section {
+    let args = readable(&serde_json::to_string(&run.args).unwrap_or_default());
+    match &run.end {
+        Some(end) => {
+            let ms = end["ms"].as_f64().map(|ms| format!(" · {:.1}s", ms / 1000.0)).unwrap_or_default();
+            let result = content_text(&end["result"]);
+            let mut body = format!("{args}\n──\n{}", readable(&result));
+            let error = content_text(&end["error"]);
+            if !error.is_empty() {
+                body.push_str(&format!("\n{} {error}", str_of(end, "error_type")));
+            }
+            let style = if end["status"] == "ok" { Style::Mono } else { Style::Error };
+            Section::new(style, format!("{} · {}{ms}", run.name, str_of(end, "status")), body, 16)
+        }
+        None => Section::new(Style::Mono, format!("{} · running", run.name), args, 16),
+    }
+}
+
+pub(crate) fn call_name(tc: &Value) -> String {
     tc.pointer("/function/name").or_else(|| tc.get("name")).and_then(Value::as_str).unwrap_or("?").to_string()
 }
 
 /// A tool's arguments in a few words: its command or path when it has one.
-fn brief(args: &Value) -> String {
+pub(crate) fn brief(args: &Value) -> String {
     for key in ["command", "path", "query", "url", "code"] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             return s.lines().next().unwrap_or("").chars().take(90).collect();
@@ -345,7 +369,7 @@ pub fn readable(text: &str) -> String {
 }
 
 /// "in 14.7k (14.6k cached) · out 369 (think 322)"
-fn usage_text(u: &Value) -> String {
+pub(crate) fn usage_text(u: &Value) -> String {
     let n = |key: &str| u[key].as_u64().unwrap_or(0);
     if !u.is_object() {
         return String::new();
@@ -362,7 +386,7 @@ fn usage_text(u: &Value) -> String {
     s
 }
 
-fn k(x: u64) -> String {
+pub(crate) fn k(x: u64) -> String {
     if x >= 1000 { format!("{:.1}k", x as f64 / 1000.0) } else { x.to_string() }
 }
 
@@ -391,12 +415,16 @@ pub fn content_text(c: &Value) -> String {
     }
 }
 
+/// Stops a trace follower when dropped: its stdin closes, `read` returns, and `kill 0` ends the pipeline.
+pub struct Follower(#[allow(dead_code)] ChildStdin);
+
 /// Starts following the trace lines of `session`, each sent as `Event::Api`. The follower runs on the
-/// agent's host when the agent command is `ssh ... HOST ...`, else here; it ends when its stdin closes,
-/// which is when this process ends or the events channel closes.
-pub fn follow(agent: &[String], session: &str, events: Sender<Event>) {
+/// agent's host when the agent command is `ssh ... HOST ...`, else here; it runs until the returned
+/// `Follower` is dropped or this process ends. A session can end long before the service does, and a
+/// quiet trace never wakes the reader, so the session must hold the `Follower` to stop it.
+pub fn follow(agent: &[String], session: &str, events: Sender<Event>) -> Option<Follower> {
     if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) {
-        return;
+        return None;
     }
     // `read` waits for our end of stdin to close; `kill 0` then stops the pipeline with its shell.
     let script = format!(
@@ -418,9 +446,12 @@ pub fn follow(agent: &[String], session: &str, events: Sender<Event>) {
         }
     };
     cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let Ok(mut child) = cmd.spawn() else { return };
-    let Some(stdout) = child.stdout.take() else { return };
-    let stdin = child.stdin.take();
+    let mut child = cmd.spawn().ok()?;
+    let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    };
     let _ = std::thread::Builder::new().name("api-trace".into()).spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
@@ -428,10 +459,10 @@ pub fn follow(agent: &[String], session: &str, events: Sender<Event>) {
                 break;
             }
         }
-        drop(stdin);
-        let _ = child.kill();
+        // not kill(): that would stop only the shell and leave tail and grep behind
         let _ = child.wait();
     });
+    Some(Follower(stdin))
 }
 
 /// Where the agent runs: the ssh host of an agent command run through ssh, else "local".

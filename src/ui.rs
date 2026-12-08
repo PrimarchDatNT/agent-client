@@ -2,8 +2,9 @@
 //! this one as a card with its model, context and buttons, then its model API calls turn by turn, then its
 //! protocol traffic), in the
 //! middle the chat drawn the way Claude Code draws itself in a terminal (`>` prompts on a band, `●` replies,
-//! tool lines with their `⎿` output, a braille spinner and `Working…` while a turn runs), on the right an inspector for the call or
-//! the traffic picked in the tree, and a status bar along the bottom.
+//! tool lines with their `⎿` output, a braille spinner and `Working…` while a turn runs) or, on its other tab, the
+//! session's trajectory (`ledger.rs`), on the right an inspector for the call or the traffic picked in the tree or
+//! the record picked in the trajectory, and a status bar along the bottom.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use gpui::{
     ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, div, img, list, px,
 };
 use std::sync::Arc;
-use gpui_component::input::{InputEvent, Textarea, TextareaState};
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
 
@@ -25,6 +26,9 @@ use crate::proto::{SessionInfo, Status, ToService, now_ms};
 use crate::api::{ApiTrace, CallState, Item, Style};
 use crate::style::*;
 use crate::thread::{Entry, Thread};
+use crate::trajectory::{At, Trajectory};
+
+mod ledger;
 
 const MAC: bool = cfg!(target_os = "macos");
 /// claude-sessions' tree geometry: the connector line under the section caret, the icon column
@@ -50,8 +54,16 @@ enum State {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Inspect {
     None,
-    Call(usize),
+    /// a record of the trajectory: a request (also from the tree), a tool run, a prompt, a system change
+    Rec(At),
     Acp,
+}
+
+/// What the main pane shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Chat,
+    Trajectory,
 }
 
 pub struct TraceLine {
@@ -79,9 +91,25 @@ pub struct ChatView {
     /// token use of the last finished turn, from the prompt's result
     turn: Option<String>,
     api: ApiTrace,
-    /// sections of an inspected call shown whole: (row, section)
-    api_full: HashSet<(usize, usize)>,
+    /// sections of an inspected record shown whole: (record, tab, section)
+    api_full: HashSet<(At, usize, usize)>,
     inspect: Inspect,
+    /// the inspector's tab
+    tab: usize,
+    pane: Pane,
+    /// the trace as one ledger (`trajectory.rs`), and its rows as the Trajectory tab shows them
+    traj: Trajectory,
+    traj_rows: Vec<ledger::Row>,
+    traj_list: ListState,
+    /// turns folded in the ledger, by number
+    traj_folded: HashSet<usize>,
+    /// tool runs shown as records of their own
+    traj_tools: bool,
+    /// the overview in real time, idle gaps not cut
+    traj_real: bool,
+    traj_query: Entity<InputState>,
+    /// the search, lowercase
+    traj_q: String,
     /// the tree's sections folded: API calls, protocol
     folded: [bool; 2],
     tree_scroll: ScrollHandle,
@@ -145,12 +173,22 @@ impl ChatView {
                 this.send(text, cx);
             }
         });
+        let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
+        let search = cx.subscribe(&traj_query, |this: &mut Self, input, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                this.traj_q = input.read(cx).value().trim().to_lowercase();
+                this.refresh_ledger();
+                cx.notify();
+            }
+        });
+        let traj_list = ListState::new(0, ListAlignment::Top, px(600.));
+        traj_list.set_follow_mode(FollowMode::Tail);
         let state = if link.is_some() { State::Starting } else { State::Ready };
         let (hub, info) = match link {
             Some((hub, info)) => (Some(hub), info),
             None => (None, SessionInfo { created: now_ms(), ..Default::default() }),
         };
-        Self {
+        let mut this = Self {
             thread,
             open: HashSet::new(),
             chat,
@@ -162,6 +200,16 @@ impl ChatView {
             api,
             api_full: HashSet::new(),
             inspect: Inspect::None,
+            tab: 0,
+            pane: Pane::Chat,
+            traj: Trajectory { records: vec![], turns: vec![], number: Default::default() },
+            traj_rows: vec![],
+            traj_list,
+            traj_folded: HashSet::new(),
+            traj_tools: true,
+            traj_real: false,
+            traj_query,
+            traj_q: String::new(),
             folded: [false, false],
             tree_scroll: ScrollHandle::new(),
             inspect_scroll: ScrollHandle::new(),
@@ -180,8 +228,10 @@ impl ChatView {
             session: String::new(),
             turn_started: None,
             started: Instant::now(),
-            _subs: vec![sub],
-        }
+            _subs: vec![sub, search],
+        };
+        this.refresh_ledger();
+        this
     }
 
     /// The view of one of the service's sessions; its events come through the hub (`on_logged`).
@@ -347,6 +397,7 @@ impl ChatView {
                     if c.new && follow {
                         self.tree_scroll.scroll_to_bottom();
                     }
+                    self.refresh_ledger();
                 }
             }
         }
@@ -388,8 +439,22 @@ impl ChatView {
         } else if std::env::var_os("SHOT_ACP").is_some() || first_call.is_none() {
             Inspect::Acp
         } else {
-            Inspect::Call(first_call.unwrap())
+            Inspect::Rec(At::Call(first_call.unwrap()))
         };
+        // SHOT_TRAJ=1: the Trajectory tab; SHOT_PICK=N opens the ledger's Nth record, SHOT_TAB=N its tab
+        if std::env::var_os("SHOT_TRAJ").is_some() {
+            self.pane = Pane::Trajectory;
+            let pick = std::env::var("SHOT_PICK").ok().and_then(|s| s.parse::<usize>().ok());
+            if let Some(r) = pick.and_then(|i| self.traj.records.get(i)) {
+                self.inspect = Inspect::Rec(r.at);
+            }
+            self.tab = std::env::var("SHOT_TAB").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            // SHOT_NOTOOLS=1: tool runs hidden, counted on their requests
+            if std::env::var_os("SHOT_NOTOOLS").is_some() {
+                self.traj_tools = false;
+                self.refresh_ledger();
+            }
+        }
         // SHOT_RUNNING=1: mid-turn, 7 s in, a few API calls done and the last one still waiting
         if std::env::var_os("SHOT_RUNNING").is_some() {
             self.state = State::Running;
@@ -413,6 +478,7 @@ impl ChatView {
             ] {
                 self.api.apply(line);
             }
+            self.refresh_ledger();
         }
     }
 
@@ -432,9 +498,9 @@ impl ChatView {
         cx.notify();
     }
 
-    fn toggle_section(&mut self, ix: usize, section: usize, cx: &mut Context<Self>) {
-        if !self.api_full.remove(&(ix, section)) {
-            self.api_full.insert((ix, section));
+    fn toggle_section(&mut self, at: At, tab: usize, section: usize, cx: &mut Context<Self>) {
+        if !self.api_full.remove(&(at, tab, section)) {
+            self.api_full.insert((at, tab, section));
         }
         cx.notify();
     }
@@ -735,7 +801,7 @@ impl ChatView {
     }
 
     fn call_row(&self, ix: usize, s: crate::api::CallSummary, last: bool, cx: &mut Context<Self>) -> AnyElement {
-        let selected = self.inspect == Inspect::Call(ix);
+        let selected = self.inspect == Inspect::Rec(At::Call(ix));
         // the Papirus icon of its tool (or the answer, or an error), a dot when one of its tools failed
         let tool_failed = s.runs.iter().any(|r| r.ok == Some(false));
         let icon = match (s.state, crate::icons::image(call_icon(&s), cx)) {
@@ -772,14 +838,14 @@ impl ChatView {
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(div().flex_none().text_size(px(13.5)).text_color(c(FG_MUTED)).child(format!("#{}", s.n)))
+                            .child(div().flex_none().text_size(px(13.5)).text_color(c(FG_MUTED)).child(format!("#{}", self.traj.number.get(&ix).copied().unwrap_or(s.n as usize))))
                             .child(div().flex_none().text_size(px(13.5)).text_color(c(FG_STRONG)).child(what))
                             .child(div().flex_1().min_w_0().truncate().font_family(fonts(cx).mono).text_size(px(12.)).text_color(c(FG_DIM)).child(brief))
                             .child(div().flex_none().text_size(px(12.)).text_color(c(FG_MUTED)).child(right)),
                     )
                     .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(if s.tokens.is_empty() { s.model.clone() } else { s.tokens.clone() })),
             )
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(Inspect::Call(ix), cx)))
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.open_record(At::Call(ix), true, cx)))
             .into_any_element()
     }
 
@@ -808,7 +874,11 @@ impl ChatView {
             .font_family(fonts.mono.clone())
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.))
-            .child(div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(16.)).child(chat))
+            .child(self.pane_tabs(cx))
+            .child(match self.pane {
+                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).child(chat).into_any_element(),
+                Pane::Trajectory => div().flex_1().min_h_0().child(self.ledger_pane(cx)).into_any_element(),
+            })
             .when_some(working, |d, (frame, secs)| {
                 d.child(
                     h_flex()
@@ -845,6 +915,43 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Chat or Trajectory, above the main pane; the empty part of the strip moves the window.
+    fn pane_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let requests = self.traj.number.len();
+        let tab = |id: &'static str, label: String, pane: Pane, cx: &mut Context<Self>| {
+            let on = self.pane == pane;
+            div()
+                .id(id)
+                .h(px(34.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .border_b_2()
+                .border_color(if on { c(ACCENT) } else { ca(0, 0.) })
+                .text_size(px(12.5))
+                .text_color(c(if on { FG_STRONG } else { FG_DIM }))
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(FG_STRONG)))
+                .child(label)
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.pane = pane;
+                    cx.notify();
+                }))
+        };
+        let traj_label = if requests > 0 { format!("Trajectory · {requests}") } else { "Trajectory".to_string() };
+        h_flex()
+            .flex_none()
+            .px(px(12.))
+            .gap(px(4.))
+            .font_family(fonts(cx).ui)
+            .border_b_1()
+            .border_color(c(BORDER))
+            .child(tab("pane-chat", "Chat".into(), Pane::Chat, cx))
+            .child(tab("pane-trajectory", traj_label, Pane::Trajectory, cx))
+            .child(div().id("pane-drag").flex_1().h(px(34.)).on_mouse_down(MouseButton::Left, drag_window))
+            .into_any_element()
+    }
+
     // ------------------------------------------------------------------------------------------ the inspector
 
     fn inspector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -860,35 +967,49 @@ impl ChatView {
                 .size_full();
                 ("ACP TRAFFIC".into(), format!("{} lines · click a row for its JSON", self.trace.len()), div().size_full().pb(px(8.)).child(rows).into_any_element())
             }
-            Inspect::Call(ix) => {
-                let Some(Item::Call(call)) = self.api.items.get(ix) else { return None };
-                let s = self.api.summary(call);
-                let sections: Vec<AnyElement> = self
-                    .api
-                    .sections(call)
+            Inspect::Rec(at) => {
+                if self.traj.find(at).is_none() {
+                    return None;
+                }
+                let tab = self.tab.min(crate::trajectory::tabs(at).len() - 1);
+                let sections: Vec<AnyElement> = crate::trajectory::sections(&self.api, &self.traj, at, tab)
                     .into_iter()
                     .enumerate()
                     .map(|(i, sec)| {
-                        let full = self.api_full.contains(&(ix, i));
-                        section_el(&view, ix, i, sec, full, &fonts)
+                        let full = self.api_full.contains(&(at, tab, i));
+                        section_el(&view, at, tab, i, sec, full, &fonts)
                     })
                     .collect();
-                let body = div()
-                    .id("inspect")
-                    .size_full()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.inspect_scroll)
-                    .child(
-                        v_flex()
-                            .px(px(16.))
-                            .pt(px(2.))
-                            .pb(px(20.))
-                            .gap(px(8.))
-                            .when(!s.tokens.is_empty(), |d| d.child(div().pb(px(4.)).text_size(px(12.5)).text_color(c(FG_MUTED)).child(s.tokens.clone())))
-                            .children(sections),
-                    );
-                let sub = [s.model.clone(), s.timing.clone()].into_iter().filter(|x| !x.is_empty()).collect::<Vec<_>>().join(" · ");
-                (format!("CALL #{}", s.n), sub, body.into_any_element())
+                let tabs = h_flex().flex_none().px(px(10.)).gap(px(2.)).border_b_1().border_color(c(BORDER)).children(
+                    crate::trajectory::tabs(at).iter().enumerate().map(|(i, name)| {
+                        let on = i == tab;
+                        div()
+                            .id(SharedString::from(format!("tab-{i}")))
+                            .h(px(30.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .border_b_2()
+                            .border_color(if on { c(ACCENT) } else { ca(0, 0.) })
+                            .text_size(px(12.))
+                            .text_color(c(if on { FG_STRONG } else { FG_DIM }))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(FG_STRONG)))
+                            .child(name.to_string())
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.tab = i;
+                                this.inspect_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                                cx.notify();
+                            }))
+                    }),
+                );
+                let body = v_flex().size_full().child(tabs).child(
+                    div().id("inspect").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.inspect_scroll).child(
+                        v_flex().px(px(16.)).pt(px(10.)).pb(px(20.)).gap(px(8.)).children(sections),
+                    ),
+                );
+                let (title, sub) = crate::trajectory::title(&self.api, &self.traj, at);
+                (title, sub, body.into_any_element())
             }
         };
         Some(
@@ -1435,7 +1556,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
 // ---------------------------------------------------------------------------------------------- inspector rows
 
 /// One block of an inspected call; a title that says "all N lines" opens the rest of its text.
-fn section_el(view: &Entity<ChatView>, ix: usize, i: usize, sec: crate::api::Section, full: bool, fonts: &Fonts) -> AnyElement {
+fn section_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate::api::Section, full: bool, fonts: &Fonts) -> AnyElement {
     if sec.style == Style::Heading {
         return div()
             .mt(px(6.))
@@ -1453,7 +1574,7 @@ fn section_el(view: &Entity<ChatView>, ix: usize, i: usize, sec: crate::api::Sec
     let lines = if full { usize::MAX } else { sec.lines };
     let view = view.clone();
     let title = h_flex()
-        .id(SharedString::from(format!("sec-{ix}-{i}")))
+        .id(SharedString::from(format!("sec-{at:?}-{tab}-{i}")))
         .gap(px(8.))
         .text_size(px(11.5))
         .text_color(c(if sec.style == Style::Error { DANGER } else { FG_DIM }))
@@ -1461,7 +1582,7 @@ fn section_el(view: &Entity<ChatView>, ix: usize, i: usize, sec: crate::api::Sec
         .when(can_open, |d| {
             d.cursor_pointer()
                 .child(div().flex_none().text_color(c(ACCENT)).child(if full { "show less".to_string() } else { format!("all {total} lines") }))
-                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_section(ix, i, cx)))
+                .on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_section(at, tab, i, cx)))
         });
     let text = clip(&sec.body, lines, char_cap(lines));
     let body: Option<AnyElement> = (!sec.body.is_empty() && sec.lines > 0).then(|| match sec.style {

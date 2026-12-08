@@ -12,8 +12,10 @@ tools that ran. The raw ACP traffic is there too.
 - **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
   then its model API calls turn by turn, then its protocol traffic.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
-  line per tool call with its output under `⎿`, thinking folded, permission requests as buttons.
-- **Right, the inspector:** opens for the call (or the traffic) picked in the tree.
+  line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Its other tab is
+  the session's **trajectory** (below).
+- **Right, the inspector:** opens for the call (or the traffic) picked in the tree, or the record picked in the
+  trajectory, on tabs.
 
 The look (palette, fonts, tree) is the one of [claude-sessions](https://github.com/PrimarchDatNT/claude-sessions):
 Google Sans Medium for the interface and RobotoMono Nerd Font Medium for the chat, its input and code when
@@ -87,7 +89,7 @@ Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 | `--cwd DIR` | the first session's working directory, on the agent's machine |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden) |
 | `daemon` | the agent service (the window starts it) |
 | `attach` | stdin and stdout joined to this machine's service, starting it if needed (what the window runs over ssh) |
 
@@ -116,6 +118,32 @@ api-trace` stops it.
 Once a session is open, the service follows the file with `tail -F` beside it, on the agent's machine, and logs
 the session's own lines with its other events. The follower stops with the session.
 
+## The trajectory
+
+The Trajectory tab, beside Chat, lays the API trace out after the Trajectory view of
+[deepseek-harness](https://github.com/deepseek-ai/deepseek-harness):
+
+![The Trajectory tab: the timing overview, the ledger turn by turn, a request's timing in the inspector](docs/trajectory.png)
+
+- **The ledger:** a header per turn (requests, tool runs and how many failed, time, tokens), then the turn's
+  records in log order: the user's prompt, the system prompt where it first shows or changes (what changed: its
+  length, tools added or removed), each model request (`Request #n`, numbered across the session; what came back
+  and its tokens), and under it the tool runs it asked for (arguments → result, duration). Failed records are
+  red.
+- **The timing overview:** the same records on a time axis. Requests on one lane, each split into the wait for
+  its first token and the decoding; tool runs below, parallel ones stacked. Turns start at a rule. Idle time over
+  2 s (mostly the user away between turns) is cut down to a sliver, unless Real time is on. Hover a bar for its
+  exact timing, click it to open its record.
+- **The toolbar:** Real time, fold every turn (or click a turn's header), hide the tool runs (a request then
+  counts them), and search. The search goes through everything a record holds, not only what its row shows.
+- **The inspector** opens a record on tabs. A request: Response (reasoning, text, tool calls, error), Request
+  (the messages new since the request before it, the tools on offer), System (the prompt and tools in force, what
+  changed), Timing (sent at, time to first token, decoding, tokens per second, token use and cache hit, the
+  session's tokens so far). A tool run: Result and Timing. A system change: Update, System prompt, Tools.
+
+A record still in flight has a start and no end: the overview marks where it started and the ledger says
+"running", with no duration made up. The ledger follows new records until you scroll up.
+
 ## Code
 
 | File | What it holds |
@@ -126,7 +154,9 @@ the session's own lines with its other events. The follower stops with the sessi
 | `src/acp.rs` | the ACP connection on a thread of its own |
 | `src/thread.rs` | the conversation built from session updates |
 | `src/api.rs` | the API trace: following it and folding it into calls |
+| `src/trajectory.rs` | the trace as a ledger of records, the time axis, the inspector's tabs |
 | `src/ui.rs` | the window |
+| `src/ui/ledger.rs` | the Trajectory tab: toolbar, timing overview, ledger |
 | `src/style.rs` | palette and fonts |
 | `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |
 | `src/shot.rs` | the headless render |

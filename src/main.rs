@@ -27,6 +27,7 @@ mod proto;
 mod shot;
 mod style;
 mod thread;
+mod trajectory;
 mod ui;
 
 use std::io::Write;

@@ -120,9 +120,8 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
                 .await?;
             let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?.session_id;
             let agent = init.agent_info.map(|a| a.name).unwrap_or_else(|| "agent".into());
-            if let Some(args) = &follow {
-                crate::api::follow(args, &session.to_string(), events.clone());
-            }
+            // dropped with this future, when the session closes or the agent exits
+            let _trace = follow.as_ref().and_then(|args| crate::api::follow(args, &session.to_string(), events.clone()));
             let _ = events.send(Event::Ready { agent, session: session.to_string() }).await;
 
             while let Ok(cmd) = commands.recv().await {

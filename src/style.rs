@@ -32,6 +32,8 @@ pub const TERM_BG: u32 = 0x161617;
 /// Claude Code's colors in a terminal: the bullet of a finished tool call, the "✻ Working…" line
 pub const TOOL_OK: u32 = 0x3fb27f;
 pub const SPIN: u32 = 0xe0896b;
+/// the user's records in the trajectory
+pub const USER_FG: u32 = 0xc39af2;
 
 pub fn c(hex: u32) -> Hsla {
     rgb(hex).into()
