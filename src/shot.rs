@@ -2,7 +2,9 @@
 //! on screen) into a PNG. TRACE is a file `--probe --trace` wrote: its session updates and permission
 //! requests are applied in order, its lines fill the traffic pane, its `api` lines the API pane. Without it,
 //! a made-up conversation. Env: SHOT_ACP / SHOT_PLAIN pick the inspector (traffic / none), SHOT_RUNNING draws
-//! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window.
+//! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window, SHOT_SESSIONS the
+//! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
+//! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds.
 
 use std::path::Path;
 
@@ -32,6 +34,14 @@ pub fn run(out: &Path, replay: Option<&Path>) {
                 let view = cx.new(|_| FontTest);
                 return cx.new(|cx| Root::new(view, window, cx));
             }
+            if std::env::var_os("SHOT_LIVE").is_some() {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let hub = cx.new(|cx| crate::hub::Hub::new(crate::hub::Target::Local, vec!["hermes-acp".into()], vec!["hermes-acp".into()], home, "local".into(), cx));
+                return cx.new(|cx| Root::new(hub, window, cx));
+            }
+            if std::env::var_os("SHOT_SESSIONS").is_some() {
+                return sessions_window(thread, api, trace, window, cx);
+            }
             let view = cx.new(|cx| {
                 let mut v = ChatView::new("hermes-agent".into(), "hp · ~/gp-creative".into(), thread, api, trace, None, window, cx);
                 // a Python project in git: the session's icon by claude-sessions' rules
@@ -44,6 +54,19 @@ pub fn run(out: &Path, replay: Option<&Path>) {
         })
         .expect("headless window");
     cx.run_until_parked();
+    // SHOT_LIVE: let the service's events come in for SHOT_WAIT seconds (default 5)
+    if std::env::var_os("SHOT_LIVE").is_some() {
+        let secs: u64 = std::env::var("SHOT_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            cx.run_until_parked();
+            let _ = cx.update_window(win.into(), |_, window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        }
+    }
     for _ in 0..3 {
         cx.update_window(win.into(), |_, window, cx| {
             window.refresh();
@@ -54,6 +77,47 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     }
     cx.capture_screenshot(win.into()).expect("capture").save(out).expect("png");
     println!("{}", out.display());
+}
+
+/// `SHOT_SESSIONS=1`: the hub with three sessions of a service on "hp": the conversation's (selected), a running
+/// one in a Rust project and one waiting for a permission answer in the home folder.
+fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::Entity<Root> {
+    use crate::proto::{SessionInfo, Status};
+    let now = crate::proto::now_ms();
+    let info = |sid: &str, cwd: &str, title: &str, status, mins: u64| SessionInfo {
+        sid: sid.into(),
+        agent: vec!["hermes-acp".into()],
+        cwd: cwd.into(),
+        created: now - mins * 60_000,
+        title: title.into(),
+        status,
+        name: "hermes-agent".into(),
+        prompts: 1,
+        last: now - mins * 30_000,
+        ..Default::default()
+    };
+    let sessions = vec![
+        info("a", "/home/datnt/Projects/btfix", "Fix bluetooth pairing on resume", Status::Running, 40),
+        info("b", "/home/datnt/gp-creative", "", Status::Ready, 20),
+        info("c", "/home/datnt", "Weekly push plan", Status::Waiting, 5),
+    ];
+    let folder = |names: &[&str]| crate::icons::Folder { home: "/home/datnt".into(), entries: names.iter().map(|s| s.to_string()).collect() };
+    let folders = vec![
+        ("/home/datnt/Projects/btfix".to_string(), folder(&["Cargo.toml", "src", ".git"])),
+        ("/home/datnt/gp-creative".to_string(), folder(&["pyproject.toml", ".git", "gpc.py"])),
+        ("/home/datnt".to_string(), folder(&["Desktop", "Projects"])),
+    ];
+    let selected = sessions[1].clone();
+    let hub = cx.new(|cx| {
+        let weak = cx.entity().downgrade();
+        let view = cx.new(|cx| {
+            let mut v = ChatView::new("hermes-agent".into(), "hp · ~/gp-creative".into(), thread, api, trace, Some((weak, selected)), window, cx);
+            v.expand_for_shot();
+            v
+        });
+        crate::hub::Hub::offline("hp", sessions, folders, "b", view)
+    });
+    cx.new(|cx| Root::new(hub, window, cx))
 }
 
 /// `SHOT_FONTS=1`: the interface and mono families at 400 / 500 / 700, one 60 px band each, to check the weight

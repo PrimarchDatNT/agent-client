@@ -16,9 +16,10 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::{AcpAgent, Agent, LineDirection, Responder, V1};
 use async_channel::{Receiver, Sender};
+use serde::{Deserialize, Serialize};
 
 /// Which way a raw line went.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dir {
     /// to the agent
     Out,
@@ -28,7 +29,9 @@ pub enum Dir {
     Err,
 }
 
-#[derive(Debug)]
+/// Everything a session's log holds. The connection sends all but `Prompt` and `Answered`, which the service
+/// (`daemon.rs`) logs itself when a window sends a prompt or answers a request, so every window shows them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Trace(Dir, String),
     /// initialized and a session is open
@@ -42,6 +45,10 @@ pub enum Event {
     Closed(String),
     /// a line of the model API trace (see `api.rs`)
     Api(String),
+    /// a prompt sent to the agent
+    Prompt(String),
+    /// a permission request answered: the option's name, or "cancelled"
+    Answered { id: u64, label: String },
 }
 
 #[derive(Debug)]

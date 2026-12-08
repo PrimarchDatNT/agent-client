@@ -19,6 +19,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 toml = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 unicode-normalization = "0.1"
+libc = "0.2"
 
 [features]
 # --shot: render the window headless into a PNG (no window opens); test-only GPUI APIs

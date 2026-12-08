@@ -1,6 +1,12 @@
 //! agent-client: a small native chat client for ACP agents (Hermes first).
 //!
 //!   agent-client [--cwd DIR] [-- AGENT COMMAND...]            the chat window (default agent: hermes-acp)
+//!       The sessions live in the agent service (`daemon.rs`) on the agent's machine, not in the window: the window
+//!       connects to it (starting it when none runs), lists its sessions and shows them live. A session opens in
+//!       DIR when the service has none. `-- ssh [opts] HOST CMD`: the service runs on HOST (reached with
+//!       `ssh [opts] HOST agent-client attach`) and runs CMD there.
+//!   agent-client daemon                                       the agent service itself (started on demand)
+//!   agent-client attach                                       stdio joined to this machine's service (for ssh)
 //!   agent-client --shot OUT.png [--replay TRACE]             (built with --features shot) the window rendered
 //!       headless into a PNG, no window opens: a recorded --trace replayed, else a made-up conversation
 //!   agent-client --probe PROMPT [--allow] [--trace FILE] [--cwd DIR] [-- AGENT COMMAND...]
@@ -13,7 +19,10 @@
 
 mod acp;
 mod api;
+mod daemon;
+mod hub;
 mod icons;
+mod proto;
 #[cfg(feature = "shot")]
 mod shot;
 mod style;
@@ -71,6 +80,11 @@ fn args() -> Args {
 }
 
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("daemon") => std::process::exit(daemon::run()),
+        Some("attach") => std::process::exit(daemon::attach()),
+        _ => {}
+    }
     let a = args();
     if let Some(prompt) = a.probe.clone() {
         return probe(a, prompt);
@@ -92,12 +106,12 @@ fn gui(a: Args) {
     use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
     use gpui_component::Root;
 
-    let (ev_tx, ev_rx) = async_channel::unbounded();
-    let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    acp::spawn(a.agent.clone(), a.cwd.clone(), a.api_trace, ev_tx, cmd_rx);
-    let title = a.agent.join(" ");
-    let place = format!("{} · {}", api::host(&a.agent), a.cwd.display());
-    let (cwd, agent) = (a.cwd.display().to_string(), a.agent.clone());
+    // the service runs where the agent does: here, or on the ssh host, with the command that follows the host
+    let (target, agent) = match api::ssh_prefix(&a.agent) {
+        Some(prefix) => (hub::Target::Remote(prefix.clone()), a.agent[prefix.len()..].to_vec()),
+        None => (hub::Target::Local, a.agent.clone()),
+    };
+    let (launch, cwd, host) = (a.agent.clone(), a.cwd.display().to_string(), api::host(&a.agent));
     gpui_platform::application().run(move |cx| {
         gpui_component::init(cx);
         style::init(cx);
@@ -114,14 +128,12 @@ fn gui(a: Args) {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            let view = cx.new(|cx| {
-                let mut v = ui::ChatView::new(title, place, thread::Thread::default(), api::ApiTrace::default(), vec![], Some((cmd_tx, ev_rx)), window, cx);
-                v.locate(cwd, agent, cx);
-                v
-            });
-            cx.new(|cx| Root::new(view, window, cx))
+            let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
+            cx.new(|cx| Root::new(hub, window, cx))
         })
         .detach_and_log_err(cx);
+        // the sessions stay in the service: closing the window ends only the window
+        cx.on_window_closed(|cx, _| cx.quit()).detach();
         cx.activate(true);
     });
 }
@@ -198,6 +210,8 @@ fn probe(a: Args, prompt: String) {
                 std::process::exit(1);
             }
             acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
+            // logged by the service only
+            acp::Event::Prompt(_) | acp::Event::Answered { .. } => {}
         }
     }
 }

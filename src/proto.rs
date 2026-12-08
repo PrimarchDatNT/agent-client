@@ -1,0 +1,89 @@
+//! What the window and the agent service (`daemon.rs`) say to each other: one JSON object per line, over the
+//! service's Unix socket, or over `ssh HOST agent-client attach` when the service runs on the agent's machine.
+//!
+//! Every session's events are logged in the service with a sequence number. A window attaches to a session
+//! with the first number it lacks and gets the logged events from there on, then the new ones as they come:
+//! a window opened later, or one that lost its connection, catches up without gaps or repeats.
+//!
+//! Compatibility: messages and fields are only ever added (new fields `#[serde(default)]`), never changed or
+//! removed, so a window and a service from different builds keep talking. A line that doesn't parse is skipped.
+
+use serde::{Deserialize, Serialize};
+
+use crate::acp::Event;
+
+/// One more for each message added.
+pub const VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "t")]
+pub enum ToService {
+    Hello { version: u32 },
+    /// open a session: the agent command (as the service's machine runs it) in `cwd`; answered with `Opened`
+    New { agent: Vec<String>, cwd: String },
+    /// this session's events from `from` (its seq; 1 = all) on, then every new one
+    Attach { sid: String, #[serde(default)] from: u64 },
+    Detach { sid: String },
+    Prompt { sid: String, text: String },
+    Cancel { sid: String },
+    /// the option picked for a permission request (None cancels it), and its name for the log
+    Permission { sid: String, id: u64, option: Option<String>, label: String },
+    /// end the session: its agent process stops
+    Close { sid: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "t")]
+pub enum FromService {
+    Hello { version: u32, pid: u32 },
+    /// every session the service holds, sent after Hello and whenever one changes
+    Sessions { list: Vec<SessionInfo> },
+    /// `at`: when the service logged it, in ms since the epoch
+    Event { sid: String, seq: u64, at: u64, ev: Event },
+    /// the session this connection's `New` opened
+    Opened { sid: String },
+    Err { msg: String },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Status {
+    #[default]
+    Starting,
+    Ready,
+    Running,
+    /// a permission request waits for an answer
+    Waiting,
+    Closed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct SessionInfo {
+    pub sid: String,
+    pub agent: Vec<String>,
+    pub cwd: String,
+    /// ms since the epoch
+    pub created: u64,
+    /// the agent's name for the session (empty until it gives one)
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub status: Status,
+    /// the agent's own name ("hermes-agent")
+    #[serde(default)]
+    pub name: String,
+    /// the first prompt, for a session the agent hasn't named yet
+    #[serde(default)]
+    pub first_prompt: String,
+    #[serde(default)]
+    pub prompts: u32,
+    /// the last event, ms since the epoch
+    #[serde(default)]
+    pub last: u64,
+    /// why it closed, when it did
+    #[serde(default)]
+    pub closed: String,
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}

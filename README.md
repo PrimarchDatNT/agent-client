@@ -9,8 +9,8 @@ tools that ran. The raw ACP traffic is there too.
 
 ![agent-client: the session and its API calls on the left, the chat, one call opened on the right](docs/screenshot.png)
 
-- **Left, the tree:** the session as a card (model, effort, context use, last turn's tokens), then the model API
-  calls of each turn, then the protocol traffic.
+- **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
+  then its model API calls turn by turn, then its protocol traffic.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons.
 - **Right, the inspector:** opens for the call (or the traffic) picked in the tree.
@@ -28,6 +28,29 @@ client reads `~/.config/claude-sessions/icons.toml` when it exists (never writes
 the same defaults otherwise (`src/icons.toml`). The folder is looked at on the agent's machine, over its ssh when
 remote. An API call shows its tool's icon (terminal, file, web…), the answer a chat icon, a failed call an error
 icon, and a dot marks a call one of whose tools failed. Without Papirus the glyph icons stay.
+
+## Sessions live in a service, the window is a client
+
+As in claude-sessions, closing the window doesn't end what runs in it. A small background process, the agent
+service (`agent-client daemon`, `src/daemon.rs`), runs on the agent's machine and holds every session: the agent
+process, its ACP connection, permission requests waiting for an answer, and a log of all the session's events.
+The window only draws. It connects to the service, lists its sessions in the tree (Running, Waiting, Closed as
+claude-sessions' pills, `+` for a new one), and shows the selected one from its log, then live.
+
+- Closing the window, updating the app or a crash leave a turn running. The next window shows it as it is, mid-turn
+  included, with everything that happened meanwhile. Several windows can follow the same session.
+- The window starts the service when none runs. One per user, with a lock. The socket and its log, `agentd.log`,
+  are in `$XDG_RUNTIME_DIR/agent-client` (Linux) or `~/Library/Caches/agent-client` (macOS), or in
+  `AGENT_CLIENT_DIR`. With no session and no window left it leaves after a minute.
+- For an agent behind ssh (`-- ssh -T myhost hermes-acp`), the service runs on that host. The window reaches it
+  with `ssh -T myhost agent-client attach` (`~/.local/bin/agent-client` there, or the path in
+  `AGENT_CLIENT_REMOTE`). So a session goes on while the laptop sleeps or the network drops. The window connects
+  again every 2 s and catches up from the last event it has.
+- "Close session" ends a session and its agent process. A running turn asks for a second click first.
+- The logs are in memory. A service that ends (killed, machine restarted) takes its sessions with it, and Hermes
+  keeps the conversations.
+- Protocol: one JSON object per line (`src/proto.rs`). Messages and fields are only ever added, so a window and a
+  service from different builds keep talking.
 
 ## Build
 
@@ -47,20 +70,26 @@ headless render ran on an Intel HD 3000 through OpenGL.
 agent-client [--cwd DIR] [-- AGENT COMMAND...]
 ```
 
-The agent command defaults to `hermes-acp`. To run the agent on another machine, put ssh in front of it:
+The agent command defaults to `hermes-acp`. To run the agent on another machine, put ssh in front of it. That
+machine needs agent-client too, for its service:
 
 ```sh
 agent-client --cwd /srv/project -- ssh -T myhost hermes-acp
 ```
 
+The window opens the service's most recent session, or one in DIR when there is none. `+` opens another in the
+selected session's folder.
+
 Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 
 | Option | What it does |
 | --- | --- |
-| `--cwd DIR` | the session's working directory, on the agent's machine |
+| `--cwd DIR` | the first session's working directory, on the agent's machine |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service) |
+| `daemon` | the agent service (the window starts it) |
+| `attach` | stdin and stdout joined to this machine's service, starting it if needed (what the window runs over ssh) |
 
 ## The model API trace (Hermes)
 
@@ -84,14 +113,16 @@ hermes plugins enable api-trace          # the running gateway picks it up
 The plugin records every Hermes session on that machine, not only this client's. `hermes plugins disable
 api-trace` stops it.
 
-Once its session is open, the client follows the file with `tail -F` on the agent's machine. When the agent runs
-through ssh, that goes over the same ssh. Only the session's own lines come back, filtered on the agent's side.
-The follower stops when the client exits.
+Once a session is open, the service follows the file with `tail -F` beside it, on the agent's machine, and logs
+the session's own lines with its other events. The follower stops with the session.
 
 ## Code
 
 | File | What it holds |
 | --- | --- |
+| `src/daemon.rs` | the agent service: sessions, their logs, `attach` |
+| `src/proto.rs` | what the window and the service say to each other |
+| `src/hub.rs` | the window's connection to the service, its session list |
 | `src/acp.rs` | the ACP connection on a thread of its own |
 | `src/thread.rs` | the conversation built from session updates |
 | `src/api.rs` | the API trace: following it and folding it into calls |

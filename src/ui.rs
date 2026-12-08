@@ -1,5 +1,6 @@
-//! The window, laid out and colored as claude-sessions is: on the left the tree (the session as a card with
-//! its model, context and buttons, then the model API calls of each turn, then the protocol traffic), in the
+//! A session's view, laid out and colored as claude-sessions is: on the left the tree (the service's sessions,
+//! this one as a card with its model, context and buttons, then its model API calls turn by turn, then its
+//! protocol traffic), in the
 //! middle the chat drawn the way Claude Code draws itself in a terminal (`>` prompts on a band, `●` replies,
 //! tool lines with their `⎿` output, a braille spinner and `Working…` while a turn runs), on the right an inspector for the call or
 //! the traffic picked in the tree, and a status bar along the bottom.
@@ -7,19 +8,20 @@
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use agent_client_protocol::v1::schema::{PermissionOptionId, PermissionOptionKind, ToolCallStatus, ToolKind};
-use async_channel::{Receiver, Sender};
+use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolCallStatus, ToolKind};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, Window, div, img, list, px,
+    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, div, img, list, px,
 };
 use std::sync::Arc;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
 
-use crate::acp::{Command, Dir, Event};
+use crate::acp::{Dir, Event};
+use crate::hub::{Conn, Hub};
+use crate::proto::{SessionInfo, Status, ToService, now_ms};
 use crate::api::{ApiTrace, CallState, Item, Style};
 use crate::style::*;
 use crate::thread::{Entry, Thread};
@@ -85,7 +87,18 @@ pub struct ChatView {
     tree_scroll: ScrollHandle,
     inspect_scroll: ScrollHandle,
     input: Entity<TextareaState>,
-    commands: Option<Sender<Command>>,
+    /// the service connection this session goes through (none in screenshots)
+    hub: Option<WeakEntity<Hub>>,
+    /// the service's id of the session
+    sid: String,
+    /// the last logged event applied: one seen again (after a reconnect) is skipped
+    last_seq: u64,
+    /// when the service opened the session, ms since the epoch: trace times count from it
+    created_ms: u64,
+    /// the spinner's timer runs
+    spinning: bool,
+    /// "Close session" was clicked once while a turn ran: the next click stops it
+    close_armed: bool,
     state: State,
     agent: String,
     /// where the agent runs: "hp · /tmp/acp-probe"
@@ -107,7 +120,7 @@ impl ChatView {
         thread: Thread,
         api: ApiTrace,
         trace: Vec<TraceLine>,
-        link: Option<(Sender<Command>, Receiver<Event>)>,
+        link: Option<(WeakEntity<Hub>, SessionInfo)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -125,25 +138,18 @@ impl ChatView {
         let sub = cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
             if let InputEvent::PressEnter { shift: false, .. } = ev {
                 let text = input.read(cx).value().to_string();
-                if text.trim().is_empty() || this.state != State::Ready {
+                if text.trim().is_empty() || this.state != State::Ready || !this.connected(cx) {
                     return;
                 }
                 input.update(cx, |s, cx| s.set_value("", window, cx));
                 this.send(text, cx);
             }
         });
-        let commands = link.as_ref().map(|(tx, _)| tx.clone());
         let state = if link.is_some() { State::Starting } else { State::Ready };
-        if let Some((_, events)) = link {
-            cx.spawn(async move |this, cx| {
-                while let Ok(ev) = events.recv().await {
-                    if this.update(cx, |this, cx| this.on_event(ev, cx)).is_err() {
-                        break;
-                    }
-                }
-            })
-            .detach();
-        }
+        let (hub, info) = match link {
+            Some((hub, info)) => (Some(hub), info),
+            None => (None, SessionInfo { created: now_ms(), ..Default::default() }),
+        };
         Self {
             thread,
             open: HashSet::new(),
@@ -160,11 +166,16 @@ impl ChatView {
             tree_scroll: ScrollHandle::new(),
             inspect_scroll: ScrollHandle::new(),
             input,
-            commands,
+            hub,
+            sid: info.sid,
+            last_seq: 0,
+            created_ms: info.created,
+            spinning: false,
+            close_armed: false,
             state,
             agent: title,
             place,
-            cwd: String::new(),
+            cwd: info.cwd,
             folder: None,
             session: String::new(),
             turn_started: None,
@@ -173,42 +184,69 @@ impl ChatView {
         }
     }
 
-    /// The session's folder, for its icon: listed in the background, through the agent's ssh when remote.
-    pub fn locate(&mut self, cwd: String, agent: Vec<String>, cx: &mut Context<Self>) {
-        self.cwd = cwd.clone();
-        let listing = cx.background_executor().spawn(async move { crate::icons::Folder::list(&agent, &cwd) });
-        cx.spawn(async move |this, cx| {
-            let folder = listing.await;
-            let _ = this.update(cx, |this, cx| {
-                this.folder = folder;
-                cx.notify();
-            });
-        })
-        .detach();
+    /// The view of one of the service's sessions; its events come through the hub (`on_logged`).
+    pub fn for_session(hub: WeakEntity<Hub>, info: SessionInfo, place: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = if info.name.is_empty() { "hermes-agent".to_string() } else { info.name.clone() };
+        Self::new(name, place, Thread::default(), ApiTrace::default(), vec![], Some((hub, info)), window, cx)
     }
 
-    /// A folder as `locate` would have found it, for screenshots.
+    pub fn last_seq(&self) -> u64 {
+        self.last_seq
+    }
+
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub fn set_place(&mut self, place: String) {
+        self.place = place;
+    }
+
+    fn hub_entity(&self) -> Option<Entity<Hub>> {
+        self.hub.as_ref().and_then(|h| h.upgrade())
+    }
+
+    /// The service can be told something now (always true without one, in screenshots).
+    fn connected(&self, cx: &App) -> bool {
+        self.hub_entity().is_none_or(|h| h.read(cx).conn == Conn::Up)
+    }
+
+    /// Something said to the service about this session.
+    fn tell(&self, msg: ToService, cx: &mut App) {
+        if let Some(hub) = self.hub.as_ref().and_then(|h| h.upgrade()) {
+            hub.read(cx).send(msg);
+        }
+    }
+
+    /// A folder as the hub would have listed it, for screenshots.
     #[allow(dead_code)]
     pub fn set_folder(&mut self, cwd: &str, folder: crate::icons::Folder) {
         self.cwd = cwd.to_string();
         self.folder = Some(folder);
     }
 
+    /// The prompt goes to the service, which logs it: it shows (here and in every window) when it comes back.
     fn send(&mut self, text: String, cx: &mut Context<Self>) {
-        let c = self.thread.push(Entry::User(text.clone()));
-        self.changed(c);
-        if let Some(tx) = &self.commands {
-            let _ = tx.try_send(Command::Prompt(text));
-        }
+        self.tell(ToService::Prompt { sid: self.sid.clone(), text }, cx);
+        // nothing may be sent until it is back
         self.state = State::Running;
         self.turn_started = Some(Instant::now());
-        // the spinner frames and the seconds of "Working…"
+        self.spin(cx);
+        cx.notify();
+    }
+
+    /// The spinner frames and the seconds of "Working…", while a turn runs.
+    fn spin(&mut self, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.spinning, true) {
+            return;
+        }
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(SPIN_MS)).await;
                 let going = this.update(cx, |this, cx| {
                     cx.notify();
-                    this.state == State::Running
+                    this.spinning = this.state == State::Running;
+                    this.spinning
                 });
                 if !matches!(going, Ok(true)) {
                     break;
@@ -216,14 +254,11 @@ impl ChatView {
             }
         })
         .detach();
-        cx.notify();
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.state == State::Running {
-            if let Some(tx) = &self.commands {
-                let _ = tx.try_send(Command::Cancel);
-            }
+            self.tell(ToService::Cancel { sid: self.sid.clone() }, cx);
         }
         cx.notify();
     }
@@ -237,10 +272,19 @@ impl ChatView {
         }
     }
 
-    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+    /// An event of the session's log, as the service sent it: `seq` its number, `at` when it was logged.
+    pub fn on_logged(&mut self, seq: u64, at: u64, ev: Event, cx: &mut Context<Self>) {
+        if seq <= self.last_seq {
+            return;
+        }
+        self.last_seq = seq;
+        self.on_event(ev, at, cx);
+    }
+
+    fn on_event(&mut self, ev: Event, at: u64, cx: &mut Context<Self>) {
         match ev {
             Event::Trace(dir, text) => {
-                let line = TraceLine { at: self.started.elapsed().as_secs_f32(), dir, text };
+                let line = TraceLine { at: at.saturating_sub(self.created_ms) as f32 / 1000., dir, text };
                 if let Some(u) = turn_usage(&line) {
                     self.turn = Some(u);
                 }
@@ -256,7 +300,23 @@ impl ChatView {
             Event::Ready { agent, session } => {
                 self.agent = agent;
                 self.session = session;
-                self.state = State::Ready;
+                if self.state == State::Starting {
+                    self.state = State::Ready;
+                }
+            }
+            Event::Prompt(text) => {
+                let c = self.thread.push(Entry::User(text));
+                self.changed(c);
+                self.state = State::Running;
+                // the turn's clock starts when the service sent the prompt, also for a window opened later
+                let ago = Duration::from_millis(now_ms().saturating_sub(at));
+                self.turn_started = Instant::now().checked_sub(ago).or(Some(Instant::now()));
+                self.spin(cx);
+            }
+            Event::Answered { id, label } => {
+                if let Some(c) = self.thread.answer(id, label) {
+                    self.changed(c);
+                }
             }
             Event::Update(u) => {
                 if let Some(c) = self.thread.apply(u) {
@@ -302,14 +362,10 @@ impl ChatView {
         -self.tree_scroll.offset().y >= self.tree_scroll.max_offset().y - px(8.)
     }
 
+    /// The answer goes to the service; the request shows it answered when the service logs it.
     fn answer(&mut self, id: u64, option: Option<(String, String)>, cx: &mut Context<Self>) {
         let label = option.as_ref().map_or("cancelled".to_string(), |o| o.1.clone());
-        if let Some(c) = self.thread.answer(id, label) {
-            self.changed(c);
-        }
-        if let Some(tx) = &self.commands {
-            let _ = tx.try_send(Command::Permission(id, option.map(|o| PermissionOptionId::new(o.0))));
-        }
+        self.tell(ToService::Permission { sid: self.sid.clone(), id, option: option.map(|o| o.0), label }, cx);
         cx.notify();
     }
 
@@ -317,6 +373,9 @@ impl ChatView {
     /// (`SHOT_ACP=1`: the traffic instead, `SHOT_PLAIN=1`: no inspector).
     #[cfg(feature = "shot")]
     pub fn expand_for_shot(&mut self) {
+        if self.state == State::Starting {
+            self.state = State::Ready;
+        }
         if let Some(i) = self.thread.entries.iter().position(|e| matches!(e, Entry::Thought(_))) {
             self.open.insert(i);
         }
@@ -414,11 +473,42 @@ impl ChatView {
         } else {
             None
         };
-        let mut col = v_flex()
-            .w_full()
-            .pb(px(12.))
-            .child(section_header("tree-session", "SESSION".into(), None, None))
-            .child(self.session_card(cx))
+        let mut col = v_flex().w_full().pb(px(12.));
+        match self.hub_entity() {
+            // every session the service holds: this one as its card, the others as rows to switch to
+            Some(hub) => {
+                let rows: Vec<(SessionInfo, String, Option<Arc<crate::icons::Folder>>)> = {
+                    let h = hub.read(cx);
+                    h.sessions.iter().map(|s| (s.clone(), h.place(&s.cwd), h.folders.get(&s.cwd).cloned().flatten())).collect()
+                };
+                let n = rows.len();
+                let add = div()
+                    .id("new-session")
+                    .mr(px(8.))
+                    .size(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(5.))
+                    .text_size(px(16.))
+                    .text_color(c(FG_MUTED))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
+                    .child("+")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(h) = this.hub_entity() {
+                            h.update(cx, |h, cx| h.new_session(cx));
+                        }
+                    }));
+                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, None).child(add));
+                for (i, (info, place, folder)) in rows.into_iter().enumerate() {
+                    let last = i + 1 == n;
+                    col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(&info, place, folder, last, cx) });
+                }
+            }
+            None => col = col.child(section_header("tree-session", "SESSION".into(), None, None)).child(self.session_card(true, cx)),
+        }
+        col = col
             .child(divider())
             .child(section_header("tree-api", format!("API CALLS · {calls}"), badge, Some(self.folded[0])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.folded[0] = !this.folded[0];
@@ -482,17 +572,24 @@ impl ChatView {
     }
 
     /// The session as claude-sessions draws its selected tab: a row on an accent card, its details under a hairline.
-    fn session_card(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn session_card(&self, last: bool, cx: &mut Context<Self>) -> AnyElement {
+        let asking = self.thread.entries.iter().any(|e| matches!(e, Entry::Permission(p) if p.answer.is_none()));
         let (pill, pill_color) = match self.state {
             State::Starting => (Some("Starting"), WAIT),
+            State::Running if asking => (Some("Waiting"), WAIT),
             State::Running => (Some("Running"), ACCENT),
             State::Closed => (Some("Closed"), DANGER),
             State::Ready => (None, ACCENT),
         };
-        let title = self.thread.title.clone().unwrap_or_else(|| if self.session.is_empty() { "Connecting…".into() } else { "New session".into() });
+        let first_prompt = self.thread.entries.iter().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None });
+        let title = self.thread.title.clone().or_else(|| first_prompt.as_deref().map(first_line)).unwrap_or_else(|| {
+            if self.session.is_empty() { "Starting Hermes…".into() } else { "New session".into() }
+        });
         // the icon's topic words: the session's title, or its first prompt until Hermes names it
-        let topic_of = self.thread.title.clone().unwrap_or_else(|| {
-            self.thread.entries.iter().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }).unwrap_or_default()
+        let topic_of = self.thread.title.clone().or(first_prompt).unwrap_or_default();
+        let folder = self.folder.clone().or_else(|| {
+            let hub = self.hub_entity()?;
+            hub.read(cx).folders.get(&self.cwd).cloned().flatten().map(|f| (*f).clone())
         });
         let (model, effort) = self.model();
         let prompts = self.thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
@@ -509,7 +606,7 @@ impl ChatView {
             .gap(px(12.))
             .pl(px(7.))
             .pr(px(10.))
-            .child(match crate::icons::session(&self.cwd, &topic_of, self.folder.as_ref(), cx) {
+            .child(match crate::icons::session(&self.cwd, &topic_of, folder.as_ref(), cx) {
                 Some(i) => papirus(i, 34.),
                 None => icon_box(">_", ACCENT, 34.),
             })
@@ -561,11 +658,25 @@ impl ChatView {
                 cx.notify();
             })));
         }
+        if self.hub.is_some() {
+            // a turn in flight is asked about first: a second click stops it with the session
+            let busy = self.state == State::Running;
+            let label = if self.close_armed { "Stop and close" } else { "Close session" };
+            buttons = buttons.child(button("close-session", label, DANGER, self.close_armed).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if busy && !this.close_armed {
+                    this.close_armed = true;
+                } else if let Some(h) = this.hub_entity() {
+                    let sid = this.sid.clone();
+                    h.read(cx).close_session(&sid);
+                }
+                cx.notify();
+            })));
+        }
         details = details.child(buttons);
         div()
             .w_full()
             .relative()
-            .child(connector(SESSION_H / 2. + 1., true, ACCENT))
+            .child(connector(SESSION_H / 2. + 1., last, ACCENT))
             .child(
                 v_flex()
                     .ml(px(ROW_X - 7.))
@@ -578,6 +689,48 @@ impl ChatView {
                     .child(row)
                     .child(details),
             )
+            .into_any_element()
+    }
+
+    /// Another session of the service, as claude-sessions draws an open tab that isn't selected: a click shows it.
+    fn session_row(&self, info: &SessionInfo, place: String, folder: Option<Arc<crate::icons::Folder>>, last: bool, cx: &mut Context<Self>) -> AnyElement {
+        let topic = if info.title.is_empty() { info.first_prompt.clone() } else { info.title.clone() };
+        let title = match (info.title.is_empty(), info.first_prompt.is_empty()) {
+            (false, _) => info.title.clone(),
+            (true, false) => first_line(&info.first_prompt),
+            (true, true) => "New session".to_string(),
+        };
+        let pill = match info.status {
+            Status::Starting => Some(("Starting", WAIT)),
+            Status::Running => Some(("Running", ACCENT)),
+            Status::Waiting => Some(("Waiting", WAIT)),
+            Status::Closed => Some(("Closed", DANGER)),
+            Status::Ready => None,
+        };
+        let sid = info.sid.clone();
+        tree_row(SharedString::from(format!("session-{sid}")), CALL_H, false, last)
+            .child(match crate::icons::session(&info.cwd, &topic, folder.as_deref(), cx) {
+                Some(i) => papirus(i, 30.),
+                None => icon_box(">_", ACCENT, 30.),
+            })
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().min_w_0().truncate().text_size(px(13.5)).text_color(c(FG_STRONG)).child(title))
+                            .when_some(pill, |d, (p, color)| d.child(pill_el(p, color))),
+                    )
+                    .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(place)),
+            )
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if let Some(h) = this.hub_entity() {
+                    h.update(cx, |h, cx| h.select(&sid, cx));
+                }
+            }))
             .into_any_element()
     }
 
@@ -777,7 +930,7 @@ impl ChatView {
         )
     }
 
-    fn status_bar(&self) -> AnyElement {
+    fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (label, color) = match self.state {
             State::Starting => ("starting".to_string(), WAIT),
             State::Ready => ("ready".to_string(), ACCENT),
@@ -786,6 +939,16 @@ impl ChatView {
         };
         let calls = self.api.calls();
         let trace = if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() };
+        // the service the session lives in: its turns go on while the window is closed
+        let new_build = self.hub_entity().is_some_and(|h| h.read(cx).new_build);
+        let service = self.hub_entity().map(|h| {
+            let h = h.read(cx);
+            match &h.conn {
+                Conn::Up => (format!("service on {}", h.host), FG_MUTED),
+                Conn::Connecting => (format!("connecting to the service on {}…", h.host), WAIT),
+                Conn::Down(why) => (format!("service on {} unreachable ({why}) · retrying", h.host), DANGER),
+            }
+        });
         h_flex()
             .h(px(26.))
             .flex_none()
@@ -799,6 +962,29 @@ impl ChatView {
             .child(div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right"))
             .child(div().flex_1())
             .child(div().flex_none().text_color(c(FG_MUTED)).child(trace))
+            .when_some(service, |d, (text, color)| d.child(div().flex_none().max_w(px(420.)).truncate().text_color(c(color)).child(text)))
+            .when(new_build, |d| {
+                // claude-sessions' "New build · Restart": the window goes, the sessions stay in the service
+                d.child(
+                    div()
+                        .id("restart")
+                        .flex_none()
+                        .h(px(18.))
+                        .px(px(8.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(9.))
+                        .bg(ca(ACCENT, 0.16))
+                        .text_color(c(ACCENT))
+                        .cursor_pointer()
+                        .child("New build · Restart")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(h) = this.hub_entity() {
+                                h.update(cx, |h, cx| h.restart(cx));
+                            }
+                        })),
+                )
+            })
             .into_any_element()
     }
 }
@@ -832,7 +1018,7 @@ impl Render for ChatView {
                 }
             }))
             .child(div().flex_1().min_h_0().child(body))
-            .child(self.status_bar())
+            .child(self.status_bar(cx))
     }
 }
 
