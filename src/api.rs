@@ -128,6 +128,14 @@ pub enum Style {
     Prose,
     Thought,
     Error,
+    /// a source of the system prompt: `title` its name, `label` what changed, `body` its text as sent
+    Source,
+    /// a line diff (`title` and `label` as a source's): each line of `body` starts with ' ', '+', '-' or '@'
+    Diff,
+    /// a tool on offer: `title` its name, `body` its description, `detail` its parameters (JSON); opens on a click
+    Tool,
+    /// a line of explanation, `body` only
+    Note,
 }
 
 /// One block of an opened call: a title line and its text, cut to `lines` until it is clicked open.
@@ -136,11 +144,25 @@ pub struct Section {
     pub body: String,
     pub style: Style,
     pub lines: usize,
+    /// beside the title, quieter: "Updated", "Added"
+    pub label: String,
+    /// what an opened tool shows under its description
+    pub detail: String,
 }
 
 impl Section {
     pub fn new(style: Style, title: impl Into<String>, body: impl Into<String>, lines: usize) -> Self {
-        Section { title: title.into(), body: body.into(), style, lines }
+        Section { title: title.into(), body: body.into(), style, lines, label: String::new(), detail: String::new() }
+    }
+
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.label = label.into();
+        self
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
+        self
     }
 }
 

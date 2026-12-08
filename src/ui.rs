@@ -441,12 +441,19 @@ impl ChatView {
         } else {
             Inspect::Rec(At::Call(first_call.unwrap()))
         };
-        // SHOT_TRAJ=1: the Trajectory tab; SHOT_PICK=N opens the ledger's Nth record, SHOT_TAB=N its tab
+        // SHOT_TRAJ=1: the Trajectory tab; SHOT_PICK=N opens the ledger's Nth record (or the first whose label
+        // has that text: SHOT_PICK=updated), scrolled to, SHOT_TAB=N its tab
         if std::env::var_os("SHOT_TRAJ").is_some() {
             self.pane = Pane::Trajectory;
-            let pick = std::env::var("SHOT_PICK").ok().and_then(|s| s.parse::<usize>().ok());
-            if let Some(r) = pick.and_then(|i| self.traj.records.get(i)) {
+            let pick = std::env::var("SHOT_PICK").ok().and_then(|s| match s.parse::<usize>() {
+                Ok(i) => Some(i),
+                Err(_) => self.traj.records.iter().position(|r| r.label.to_lowercase().contains(&s.to_lowercase())),
+            });
+            if let Some((i, r)) = pick.and_then(|i| Some((i, self.traj.records.get(i)?))) {
                 self.inspect = Inspect::Rec(r.at);
+                if let Some(row) = self.traj_rows.iter().position(|row| *row == ledger::Row::Rec(i)) {
+                    self.traj_list.scroll_to_reveal_item(row);
+                }
             }
             self.tab = std::env::var("SHOT_TAB").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
             // SHOT_NOTOOLS=1: tool runs hidden, counted on their requests
@@ -876,7 +883,7 @@ impl ChatView {
             .text_size(px(13.))
             .child(self.pane_tabs(cx))
             .child(match self.pane {
-                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).child(chat).into_any_element(),
+                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(TERM_SIZE)).text_color(c(TERM_FG)).child(chat).into_any_element(),
                 Pane::Trajectory => div().flex_1().min_h_0().child(self.ledger_pane(cx)).into_any_element(),
             })
             .when_some(working, |d, (frame, secs)| {
@@ -885,8 +892,9 @@ impl ChatView {
                         .px(px(22.))
                         .pb(px(8.))
                         .gap(px(10.))
-                        .text_color(c(SPIN))
-                        .child(spinner_el(frame, 3., SPIN))
+                        .text_size(px(TERM_SIZE))
+                        .text_color(c(TERM_RED))
+                        .child(spinner_el(frame, 3.5, TERM_RED))
                         .child(format!("Working… ({secs}s · esc to interrupt)")),
                 )
             })
@@ -900,16 +908,17 @@ impl ChatView {
                     .rounded(px(6.))
                     .border_1()
                     .border_color(c(BORDER_INPUT))
-                    .child(div().pt(px(3.)).text_color(c(FG_DIM)).child(">"))
-                    .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).child(Textarea::new(&self.input).appearance(false))),
+                    .text_size(px(TERM_SIZE))
+                    .child(div().pt(px(3.)).text_color(c(TERM_DIM)).child(">"))
+                    .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).text_color(c(TERM_FG)).child(gpui_component::Sizable::with_size(Textarea::new(&self.input).appearance(false), gpui_component::Size::Large))),
             )
             .child(
                 h_flex()
                     .px(px(26.))
                     .pt(px(5.))
                     .pb(px(9.))
-                    .text_size(px(12.))
-                    .text_color(c(FG_DIM))
+                    .text_size(px(13.5))
+                    .text_color(c(TERM_DIM))
                     .child(div().min_w_0().truncate().child(footer.join(" · "))),
             )
             .into_any_element()
@@ -971,7 +980,7 @@ impl ChatView {
                 if self.traj.find(at).is_none() {
                     return None;
                 }
-                let tab = self.tab.min(crate::trajectory::tabs(at).len() - 1);
+                let tab = self.tab.min(crate::trajectory::tabs(&self.api, at).len() - 1);
                 let sections: Vec<AnyElement> = crate::trajectory::sections(&self.api, &self.traj, at, tab)
                     .into_iter()
                     .enumerate()
@@ -981,7 +990,7 @@ impl ChatView {
                     })
                     .collect();
                 let tabs = h_flex().flex_none().px(px(10.)).gap(px(2.)).border_b_1().border_color(c(BORDER)).children(
-                    crate::trajectory::tabs(at).iter().enumerate().map(|(i, name)| {
+                    crate::trajectory::tabs(&self.api, at).into_iter().enumerate().map(|(i, name)| {
                         let on = i == tab;
                         div()
                             .id(SharedString::from(format!("tab-{i}")))
@@ -1416,37 +1425,42 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle(ix, cx))
     };
     let body: AnyElement = match entry {
-        Entry::User(text) => gutter(div().text_color(c(FG_DIM)).child(">"), div().whitespace_normal().text_color(c(FG_STRONG)).child(text))
-            .bg(c(BG_INPUT))
+        Entry::User(text) => gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(text))
+            .bg(c(TERM_BAND))
             .px(px(8.))
             .py(px(5.))
             .into_any_element(),
-        Entry::Agent(text) => gutter(div().text_color(c(FG)).child("●"), div().text_color(c(FG)).child(TextView::markdown(SharedString::from(format!("agent-{ix}")), text))).into_any_element(),
+        Entry::Agent(text) => {
+            // inline code as Claude Code's Dark Green theme prints it in the user's terminal: green, no chip
+            let code = gpui::StyleRefinement::default().text_color(c(TERM_GREEN)).bg(gpui::transparent_black());
+            let md = TextView::markdown(SharedString::from(format!("agent-{ix}")), text).inline_code_style(code);
+            gutter(div().text_color(c(TERM_FG)).child("●"), div().text_color(c(TERM_FG)).child(md)).into_any_element()
+        }
         Entry::Thought(text) => {
             let preview: String = text.trim().lines().last().unwrap_or("").chars().take(140).collect();
             v_flex()
                 .w_full()
                 .gap(px(4.))
                 .child(gutter(
-                    div().text_color(c(FG_DIM)).child("✻"),
+                    div().text_color(c(TERM_DIM)).child("✻"),
                     h_flex()
                         .id(SharedString::from(format!("think-{ix}")))
                         .gap(px(8.))
                         .cursor_pointer()
-                        .text_color(c(FG_DIM))
+                        .text_color(c(TERM_DIM))
                         .child(div().flex_none().italic().child(if open { "Thinking ▾" } else { "Thinking…" }))
-                        .when(!open, |d| d.child(div().flex_1().min_w_0().italic().truncate().text_color(c(GUIDE)).child(preview)))
+                        .when(!open, |d| d.child(div().flex_1().min_w_0().italic().truncate().text_color(c(0x5c6566)).child(preview)))
                         .on_click(toggle),
                 ))
-                .when(open, |d| d.child(gutter(div(), div().italic().whitespace_normal().text_color(c(FG_DIM)).child(text))))
+                .when(open, |d| d.child(gutter(div(), div().italic().whitespace_normal().text_color(c(TERM_DIM)).child(text))))
                 .into_any_element()
         }
         Entry::Tool(tool) => {
             let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
             let mark = match tool.status {
-                ToolCallStatus::Completed => div().text_color(c(TOOL_OK)).child("●"),
-                ToolCallStatus::Failed => div().text_color(c(DANGER)).child("●"),
-                _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3., SPIN)),
+                ToolCallStatus::Completed => div().text_color(c(TERM_GREEN)).child("●"),
+                ToolCallStatus::Failed => div().text_color(c(TERM_RED)).child("●"),
+                _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3.5, TERM_RED)),
             };
             let (name, arg) = tool_head(&tool);
             let output = tidy(&tool.output);
@@ -1468,11 +1482,11 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                     h_flex()
                         .id(SharedString::from(format!("tool-{ix}")))
                         .cursor_pointer()
-                        .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(c(FG_STRONG)).child(name))
-                        .child(div().min_w_0().truncate().text_color(c(FG)).child(format!("({arg})")))
+                        .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(c(TERM_BRIGHT)).child(name))
+                        .child(div().min_w_0().truncate().text_color(c(TERM_FG)).child(format!("({arg})")))
                         .on_click(toggle.clone()),
                 ))
-                .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(FG_MUTED)).child(format!("$ {}", tool.input)))))
+                .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(TERM_DIM)).child(format!("$ {}", tool.input)))))
                 .child(gutter(
                     div(),
                     h_flex()
@@ -1480,15 +1494,15 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                         .items_start()
                         .cursor_pointer()
                         .on_click(toggle)
-                        .child(div().w(px(32.)).flex_none().text_color(c(FG_DIM)).child("⎿"))
-                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(FG_DIM)).child(out_text)),
+                        .child(div().w(px(32.)).flex_none().text_color(c(TERM_DIM)).child("⎿"))
+                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(TERM_DIM)).child(out_text)),
                 ))
                 .into_any_element()
         }
         Entry::Plan(items) => v_flex()
             .w_full()
             .gap(px(2.))
-            .child(gutter(div().text_color(c(FG)).child("●"), div().font_weight(FontWeight::BOLD).text_color(c(FG_STRONG)).child("Plan")))
+            .child(gutter(div().text_color(c(TERM_FG)).child("●"), div().font_weight(FontWeight::BOLD).text_color(c(TERM_BRIGHT)).child("Plan")))
             .children(items.into_iter().enumerate().map(|(k, i)| {
                 let (mark, color) = if i.done {
                     ("☒", FG_DIM)
@@ -1501,7 +1515,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                     div(),
                     h_flex()
                         .items_start()
-                        .child(div().w(px(32.)).flex_none().text_color(c(FG_DIM)).child(if k == 0 { "⎿" } else { "" }))
+                        .child(div().w(px(32.)).flex_none().text_color(c(TERM_DIM)).child(if k == 0 { "⎿" } else { "" }))
                         .child(div().flex_none().w(px(20.)).text_color(c(color)).child(mark))
                         .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(color)).when(i.active, |d| d.font_weight(FontWeight::BOLD)).child(i.text)),
                 )
@@ -1510,13 +1524,13 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         Entry::Permission(p) => {
             let mut buttons = h_flex().gap(px(6.)).flex_wrap();
             match &p.answer {
-                Some(a) => buttons = buttons.child(div().text_color(c(FG_DIM)).child(format!("→ {a}"))),
+                Some(a) => buttons = buttons.child(div().text_color(c(TERM_DIM)).child(format!("→ {a}"))),
                 None => {
                     for (k, (id, name, kind)) in p.options.iter().cloned().enumerate() {
                         let view = view.clone();
                         let pid = p.id;
                         let allow = matches!(kind, PermissionOptionKind::AllowOnce | PermissionOptionKind::AllowAlways);
-                        let color = if allow { ACCENT } else { DANGER };
+                        let color = if allow { TERM_GREEN } else { TERM_RED };
                         let b = div()
                             .id(SharedString::from(format!("perm-{ix}-{k}")))
                             .h(px(24.))
@@ -1542,13 +1556,13 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                 .py(px(10.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(ca(WAIT, 0.6))
-                .bg(ca(WAIT, 0.05))
-                .child(div().whitespace_normal().text_color(c(FG_STRONG)).child(format!("Allow {}?", p.title)))
+                .border_color(ca(TERM_YELLOW, 0.6))
+                .bg(ca(TERM_YELLOW, 0.05))
+                .child(div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(format!("Allow {}?", p.title)))
                 .child(buttons)
                 .into_any_element()
         }
-        Entry::Notice(text) => gutter(div().text_color(c(FG_DIM)).child("·"), div().text_color(c(FG_DIM)).child(text)).into_any_element(),
+        Entry::Notice(text) => gutter(div().text_color(c(TERM_DIM)).child("·"), div().text_color(c(TERM_DIM)).child(text)).into_any_element(),
     };
     div().w_full().pb(px(14.)).child(body).into_any_element()
 }
@@ -1558,27 +1572,35 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
 /// One block of an inspected call; a title that says "all N lines" opens the rest of its text.
 fn section_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate::api::Section, full: bool, fonts: &Fonts) -> AnyElement {
     if sec.style == Style::Heading {
+        // a group's title; a rule above it when something comes before
         return div()
-            .mt(px(6.))
-            .pt(px(10.))
-            .border_t_1()
-            .border_color(c(BORDER))
+            .when(i > 0, |d| d.mt(px(6.)).pt(px(10.)).border_t_1().border_color(c(BORDER)))
             .text_size(px(11.5))
             .text_color(c(HEADER))
             .whitespace_normal()
             .child(sec.title)
             .into_any_element();
     }
+    match sec.style {
+        Style::Note => {
+            return div().text_size(px(12.5)).text_color(c(FG_DIM)).whitespace_normal().child(sec.body).into_any_element();
+        }
+        Style::Tool => return tool_el(view, at, tab, i, sec, full, fonts),
+        _ => {}
+    }
     let total = sec.body.lines().count();
     let can_open = sec.lines > 0 && (total > sec.lines || sec.body.len() > char_cap(sec.lines));
     let lines = if full { usize::MAX } else { sec.lines };
     let view = view.clone();
+    // a source's name as harness writes it: in code type, its change beside it, kept out of a copied prompt
+    let source = matches!(sec.style, Style::Source | Style::Diff);
     let title = h_flex()
         .id(SharedString::from(format!("sec-{at:?}-{tab}-{i}")))
         .gap(px(8.))
         .text_size(px(11.5))
         .text_color(c(if sec.style == Style::Error { DANGER } else { FG_DIM }))
-        .child(div().min_w_0().truncate().child(sec.title))
+        .child(div().min_w_0().truncate().when(source, |d| d.font_family(fonts.mono.clone()).text_size(px(12.)).text_color(c(FG_MUTED))).child(sec.title))
+        .when(!sec.label.is_empty(), |d| d.child(div().flex_none().text_color(c(FG_DIM)).child(sec.label.clone())))
         .when(can_open, |d| {
             d.cursor_pointer()
                 .child(div().flex_none().text_color(c(ACCENT)).child(if full { "show less".to_string() } else { format!("all {total} lines") }))
@@ -1601,9 +1623,113 @@ fn section_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate:
             .child(text)
             .into_any_element(),
         Style::Thought => div().italic().text_size(px(13.)).text_color(c(FG_DIM)).whitespace_normal().child(text).into_any_element(),
+        Style::Source => source_text(&text, fonts),
+        Style::Diff => diff_el(&text, fonts),
         _ => div().text_size(px(13.5)).text_color(c(FG)).whitespace_normal().child(text).into_any_element(),
     });
     v_flex().w_full().gap(px(4.)).child(title).children(body).into_any_element()
+}
+
+/// A source of the system prompt as it was sent, line for line: a heading line in bold, an XML-like tag line
+/// (`<available_skills>`) quiet in code type, the rest as prose.
+fn source_text(text: &str, fonts: &Fonts) -> AnyElement {
+    v_flex()
+        .w_full()
+        .pl(px(10.))
+        .border_l_2()
+        .border_color(c(BORDER))
+        .text_size(px(13.))
+        .text_color(c(FG))
+        .children(text.lines().map(|line| {
+            let t = line.trim_start();
+            if t.is_empty() {
+                return div().h(px(8.)).into_any_element();
+            }
+            let tag = t.starts_with('<') && t.trim_end().ends_with('>') && !t[1..].contains('<') || t.starts_with("<!--");
+            div()
+                .w_full()
+                .whitespace_normal()
+                .when(t.starts_with('#'), |d| d.font_weight(FontWeight::BOLD).text_color(c(FG_STRONG)))
+                .when(tag, |d| d.font_family(fonts.mono.clone()).text_size(px(12.)).text_color(c(FG_DIM)))
+                .child(line.to_string())
+                .into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// A line diff as harness draws one: added lines green, removed red, hunk headers quiet on a band.
+fn diff_el(text: &str, fonts: &Fonts) -> AnyElement {
+    v_flex()
+        .w_full()
+        .py(px(4.))
+        .rounded(px(6.))
+        .bg(c(TERM_BG))
+        .border_1()
+        .border_color(c(BORDER))
+        .font_family(fonts.mono.clone())
+        .text_size(px(12.))
+        .children(text.lines().map(|line| {
+            let (fg, bg) = match line.chars().next() {
+                Some('+') => (ACCENT, Some(ca(ACCENT, 0.12))),
+                Some('-') => (DANGER, Some(ca(DANGER, 0.12))),
+                Some('@') => (FG_DIM, Some(ca(0xffffff, 0.04))),
+                _ => (FG_MUTED, None),
+            };
+            div().w_full().px(px(10.)).whitespace_normal().text_color(c(fg)).when_some(bg, |d, bg| d.bg(bg)).child(if line.is_empty() { " ".to_string() } else { line.to_string() }).into_any_element()
+        }))
+        .into_any_element()
+}
+
+/// A tool on offer, as harness's catalog draws one: a row with its name and description that opens on a click
+/// to the whole description and its parameters.
+fn tool_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate::api::Section, open: bool, fonts: &Fonts) -> AnyElement {
+    let view = view.clone();
+    let first = sec.body.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+    let can_open = !sec.body.is_empty() || !sec.detail.is_empty();
+    let row = h_flex()
+        .id(SharedString::from(format!("tool-{at:?}-{tab}-{i}")))
+        .w_full()
+        .min_h(px(30.))
+        .gap(px(6.))
+        .when(can_open, |d| d.cursor_pointer().hover(|s| s.bg(ca(0xffffff, 0.03))).on_click(move |_, _, cx| view.update(cx, |this, cx| this.toggle_section(at, tab, i, cx))))
+        .child(div().w(px(10.)).flex_none().text_size(px(9.)).text_color(c(FG_DIM)).child(if !can_open { "" } else if open { "▼" } else { "▶" }))
+        // nf-fa-wrench
+        .child(div().flex_none().font_family(fonts.mono.clone()).text_size(px(11.)).text_color(c(FG_DIM)).child("\u{f0ad}"))
+        .child(div().flex_none().font_family(fonts.mono.clone()).text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(c(FG_STRONG)).child(sec.title.clone()))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).text_color(c(FG_DIM)).child(first));
+    v_flex()
+        .w_full()
+        .border_b_1()
+        .border_color(c(BORDER))
+        .child(row)
+        .when(open, |d| {
+            d.child(
+                v_flex()
+                    .w_full()
+                    .pl(px(28.))
+                    .pb(px(10.))
+                    .gap(px(8.))
+                    .when(!sec.body.is_empty(), |d| d.child(div().text_size(px(13.)).text_color(c(FG)).whitespace_normal().child(sec.body.clone())))
+                    .when(!sec.detail.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(8.))
+                                .rounded(px(6.))
+                                .bg(c(TERM_BG))
+                                .border_1()
+                                .border_color(c(BORDER))
+                                .font_family(fonts.mono.clone())
+                                .text_size(px(12.))
+                                .text_color(c(FG))
+                                .whitespace_normal()
+                                .child(sec.detail.clone()),
+                        )
+                    }),
+            )
+        })
+        .into_any_element()
 }
 
 fn trace_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {

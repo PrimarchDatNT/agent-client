@@ -265,24 +265,29 @@ impl Hub {
 impl Render for Hub {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(sid) = self.selected.clone() {
-            if !self.views.contains_key(&sid) {
+            // a view is made only from the session's entry in the list: `Opened` can come before the list that
+            // has it, and a view made then had no id (its Close, prompts and card went nowhere)
+            if !self.views.contains_key(&sid)
+                && let Some(info) = self.sessions.iter().find(|s| s.sid == sid).cloned()
+            {
                 let hub = cx.entity().downgrade();
-                let info = self.sessions.iter().find(|s| s.sid == sid).cloned().unwrap_or_default();
                 let place = self.place(&info.cwd);
                 let view = cx.new(|cx| ChatView::for_session(hub, info, place, window, cx));
                 self.views.insert(sid.clone(), view);
                 self.send(ToService::Attach { sid: sid.clone(), from: 1 });
             }
-            let view = self.views[&sid].clone();
-            view.update(cx, |v, _| v.set_place(self.place(&v.cwd().to_string())));
-            return div().size_full().child(view).into_any_element();
+            if let Some(view) = self.views.get(&sid).cloned() {
+                view.update(cx, |v, _| v.set_place(self.place(&v.cwd().to_string())));
+                return div().size_full().child(view).into_any_element();
+            }
         }
-        // no session yet: the service is starting, or every session was closed
+        // no session yet: the service is starting, every session was closed, or the list with the one just
+        // opened hasn't come
         let fonts = fonts(cx);
         let (line, can_open) = match &self.conn {
             Conn::Connecting => (format!("Connecting to the agent service ({})…", self.host), false),
             Conn::Down(why) => (format!("The agent service ({}) can't be reached: {why}. Trying again…", self.host), false),
-            Conn::Up if self.asked_new || !self.listed => ("Opening a session…".to_string(), false),
+            Conn::Up if self.asked_new || !self.listed || self.selected.is_some() => ("Opening a session…".to_string(), false),
             Conn::Up => ("No session open.".to_string(), true),
         };
         div()

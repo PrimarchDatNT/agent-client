@@ -16,7 +16,9 @@ fields of its kind:
   prompt (``sys``) is written only when it changed for the session (``sys_hash`` always), and
   the messages only from where they differ from the session's previous request: ``base`` earlier
   messages are the same as last time, ``new`` holds the rest. A system message in ``new`` whose
-  text is that prompt is written as ``{"role": "system", "sys_ref": sys_hash}``.
+  text is that prompt is written as ``{"role": "system", "sys_ref": sys_hash}``. The tools on offer
+  likewise only when they changed: ``tool_names``, and ``tool_defs`` (name, description and
+  parameters of each).
 - ``api_res``: duration, time to first chunk, finish reason, usage, text, reasoning, tool calls.
 - ``api_err``: status, retry state and the error.
 - ``tool_start`` / ``tool_end``: tool name, call id, arguments; status, duration, result.
@@ -167,18 +169,25 @@ def _turn_end(kw: dict[str, Any]) -> None:
     _emit("turn_end", kw, answer=_clean(kw.get("assistant_response")))
 
 
-def _tool_names(request: Any) -> list[str] | None:
+def _tool_defs(request: Any) -> list[dict[str, Any]] | None:
+    """The tools of the request body: name, description and parameters of each."""
     body = request.get("body") if isinstance(request, dict) else None
     tools = body.get("tools") if isinstance(body, dict) else None
     if not isinstance(tools, list):
         return None
-    names = []
+    defs = []
     for tool in tools:
         fn = _get(tool, "function") or tool
         name = _get(fn, "name")
         if isinstance(name, str):
-            names.append(name)
-    return names or None
+            defs.append({"name": name, "description": _get(fn, "description"),
+                         "parameters": _get(fn, "parameters") or _get(fn, "input_schema")})
+    return defs or None
+
+
+def _tool_names(request: Any) -> list[str] | None:
+    defs = _tool_defs(request)
+    return [d["name"] for d in defs] if defs else None
 
 
 @_fail_open
@@ -217,7 +226,8 @@ def _api_req(kw: dict[str, Any]) -> None:
           max_tokens=kw.get("max_tokens"),
           started=round(started, 3) if isinstance(started, (int, float)) else None,
           sys_hash=sys_hash, sys=_clean(system) if system and sys_changed else None,
-          tool_names=names if tools_changed else None, base=base, new=new)
+          tool_names=names if tools_changed else None,
+          tool_defs=_clean(_tool_defs(kw.get("request"))) if tools_changed else None, base=base, new=new)
 
 
 @_fail_open

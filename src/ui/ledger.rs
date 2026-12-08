@@ -27,6 +27,7 @@ fn role_color(role: Role) -> u32 {
         Role::User => USER_FG,
         Role::Assistant => WORK,
         Role::Tool => TOOL_OK,
+        Role::Context => WAIT,
     }
 }
 
@@ -79,9 +80,10 @@ impl ChatView {
         }
         let same_kind = matches!(
             (self.inspect, at),
-            (Inspect::Rec(At::Call(_)), At::Call(_)) | (Inspect::Rec(At::Run(..)), At::Run(..)) | (Inspect::Rec(At::System(_)), At::System(_))
+            (Inspect::Rec(At::Call(_)), At::Call(_)) | (Inspect::Rec(At::Run(..)), At::Run(..)) | (Inspect::Rec(At::Context(..)), At::Context(..))
         );
-        if !same_kind || self.tab >= trajectory::tabs(at).len() {
+        // a SYSTEM record's tabs depend on the record (the first prompt has no Update): it opens on its first
+        if !same_kind || self.tab >= trajectory::tabs(&self.api, at).len() {
             self.tab = 0;
         }
         self.inspect = Inspect::Rec(at);

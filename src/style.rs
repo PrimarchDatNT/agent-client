@@ -1,6 +1,6 @@
 //! The look of claude-sessions (its src/theme.rs, the file manager's dark palette): the same colors, Google Sans
-//! Medium for the interface and RobotoMono Nerd Font Medium for the chat, its input and code, so the two apps look
-//! like one.
+//! Medium for the interface and RobotoMono Nerd Font Medium for code, so the two apps look like one; the chat takes
+//! the colors and size of the user's terminal (`TERM_*`).
 //!
 //! On Linux GPUI loads every face at its default weight (cosmic-text `get_font(id, Weight::NORMAL)`), so the
 //! variable Google Sans would draw Regular whatever weight is asked: there the static instances come first
@@ -28,10 +28,30 @@ pub const DANGER: u32 = 0xf28b82;
 pub const ACCENT: u32 = 0x41c77c;
 pub const WAIT: u32 = 0xe8b33c;
 pub const WORK: u32 = 0x6aaef0;
-pub const TERM_BG: u32 = 0x161617;
-/// Claude Code's colors in a terminal: the bullet of a finished tool call, the "✻ Working…" line
+/// The chat as the user's terminal draws Claude Code: Ghostty's profile "Materia Manjaro" (~/.config/ghostty/config,
+/// copied from Apple Terminal), its 16 colors and RobotoMono Nerd Font Propo Medium at 16. Claude Code's "Dark Green"
+/// theme (dark-ansi) draws with the ANSI colors, so each role takes the ANSI color it has there.
+pub const TERM_BG: u32 = 0x282828;
+/// white (7): text
+pub const TERM_FG: u32 = 0xedf0f5;
+/// bright white (15): the user's prompt, tool names
+pub const TERM_BRIGHT: u32 = 0xfbfcfc;
+/// bright black (8): secondary text, tool results
+pub const TERM_DIM: u32 = 0x7f8c8d;
+/// green (2 and 10, and blue 4 and 12 in this profile): success, inline code
+pub const TERM_GREEN: u32 = 0x41c77c;
+/// bright red (9): errors, and Claude's own color (the spinner)
+pub const TERM_RED: u32 = 0xe7564b;
+/// bright yellow (11): waiting, warnings
+pub const TERM_YELLOW: u32 = 0xf99948;
+/// the selection's background
+pub const TERM_SEL: u32 = 0x7f8c8d;
+/// the band under the user's prompt
+pub const TERM_BAND: u32 = 0x383838;
+/// the terminal's font size
+pub const TERM_SIZE: f32 = 16.;
+/// tool runs in the trajectory
 pub const TOOL_OK: u32 = 0x3fb27f;
-pub const SPIN: u32 = 0xe0896b;
 /// the user's records in the trajectory
 pub const USER_FG: u32 = 0xc39af2;
 
@@ -65,11 +85,11 @@ pub fn init(cx: &mut App) {
         wanted.iter().find(|w| names.iter().any(|n| n == *w)).map(|w| SharedString::from(w.to_string())).unwrap_or_else(|| wanted.last().unwrap().to_string().into())
     };
     let fonts = if cfg!(target_os = "macos") {
-        Fonts { ui: pick(&["Google Sans", ".SystemUIFont"]), mono: pick(&["RobotoMono Nerd Font", "SF Mono", "Menlo"]) }
+        Fonts { ui: pick(&["Google Sans", ".SystemUIFont"]), mono: pick(&["RobotoMono Nerd Font Propo", "RobotoMono Nerd Font", "SF Mono", "Menlo"]) }
     } else {
         Fonts {
             ui: pick(&["Google Sans Static", "Google Sans", "Noto Sans", "DejaVu Sans"]),
-            mono: pick(&["RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]),
+            mono: pick(&["RobotoMono Nerd Font Propo", "RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]),
         }
     };
     Theme::change(ThemeMode::Dark, None, cx);
@@ -88,7 +108,7 @@ pub fn init(cx: &mut App) {
     colors.input = c(BORDER_INPUT);
     colors.ring = ca(ACCENT, 0.6);
     colors.caret = c(FG_STRONG);
-    colors.selection = ca(ACCENT, 0.35);
+    colors.selection = ca(TERM_SEL, 0.6);
     colors.muted = c(BG_INPUT);
     colors.muted_foreground = c(FG_DIM);
     colors.secondary = c(BG_INPUT);

@@ -55,18 +55,15 @@ pub fn run(out: &Path, replay: Option<&Path>) {
         })
         .expect("headless window");
     cx.run_until_parked();
-    // SHOT_LIVE: let the service's events come in for SHOT_WAIT seconds (default 5)
-    if std::env::var_os("SHOT_LIVE").is_some() {
-        let secs: u64 = std::env::var("SHOT_WAIT").ok().and_then(|s| s.parse().ok()).unwrap_or(5);
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-        while std::time::Instant::now() < until {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            cx.run_until_parked();
-            let _ = cx.update_window(win.into(), |_, window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        }
+    // SHOT_LIVE: let the service's events come in for SHOT_WAIT seconds (default 5). SHOT_CLICK=X,Y[;X,Y…] then
+    // clicks there (window coordinates) one after another, SHOT_AFTER seconds apart and before the PNG (default
+    // 3 with SHOT_LIVE, else a moment)
+    let secs = |var, default| std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
+    let live_mode = std::env::var_os("SHOT_LIVE").is_some();
+    live(&mut cx, win.into(), if live_mode { secs("SHOT_WAIT", 5.) } else { 0.2 });
+    for at in std::env::var("SHOT_CLICK").unwrap_or_default().split(';').filter_map(point) {
+        click(&mut cx, win.into(), at);
+        live(&mut cx, win.into(), secs("SHOT_AFTER", if live_mode { 3. } else { 0.2 }));
     }
     for _ in 0..3 {
         cx.update_window(win.into(), |_, window, cx| {
@@ -78,6 +75,36 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     }
     cx.capture_screenshot(win.into()).expect("capture").save(out).expect("png");
     println!("{}", out.display());
+}
+
+/// The window drawn as it goes for `secs` seconds, the service's messages coming in.
+fn live(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, secs: f64) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs_f64(secs);
+    while std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        cx.run_until_parked();
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+    }
+}
+
+fn point(s: &str) -> Option<gpui::Point<gpui::Pixels>> {
+    let (x, y) = s.split_once(',')?;
+    Some(gpui::point(px(x.trim().parse().ok()?), px(y.trim().parse().ok()?)))
+}
+
+/// A left click at `at` (window coordinates), as the platform would deliver it: move, down, up.
+fn click(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, at: gpui::Point<gpui::Pixels>) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let m = Modifiers::default();
+    let _ = cx.update_window(win, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: m, click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: m, click_count: 1 }), cx);
+    });
+    cx.run_until_parked();
 }
 
 /// `SHOT_SESSIONS=1`: the hub with three sessions of a service on "hp": the conversation's (selected), a running

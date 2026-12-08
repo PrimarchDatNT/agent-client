@@ -1,7 +1,8 @@
 //! A session's trajectory: its model API trace (`api.rs`) projected into one ledger, laid out the way
-//! deepseek-harness's Trajectory view lays out agent activity. Turn by turn, in log order: the system prompt
-//! where it first shows or changes, the user's prompt, each model request (`Request #n`, numbered across the
-//! session) and the tool runs it asked for. Each record keeps its real start and duration. A timing overview
+//! deepseek-harness's Trajectory view lays out agent activity. Turn by turn, in log order: the user's prompt,
+//! then for each model request the system prompt and tools where they first show or change, what else came into
+//! the prompt (a steering message, a note: CONTEXT), the request (`Request #n`, numbered across the session) and
+//! the tool runs it asked for. Each record keeps its real start and duration. A timing overview
 //! puts the same records on a time axis: model requests on one lane, split into the wait for the first
 //! token and the decoding, tools below. A record still in flight has a start and no end, and no duration is
 //! made up for it. A pure projection: nothing here draws, and the trace is never changed.
@@ -18,6 +19,8 @@ pub enum Role {
     User,
     Assistant,
     Tool,
+    /// a message that came into the prompt from elsewhere than the user's prompt or a tool's result
+    Context,
 }
 
 impl Role {
@@ -27,6 +30,7 @@ impl Role {
             Role::User => "USER",
             Role::Assistant => "ASSISTANT",
             Role::Tool => "TOOL",
+            Role::Context => "CONTEXT",
         }
     }
 }
@@ -46,6 +50,8 @@ pub enum At {
     System(usize),
     Call(usize),
     Run(usize, usize),
+    /// a message of the call's `new` (its index there) that came into the prompt from elsewhere
+    Context(usize, usize),
 }
 
 pub struct Record {
@@ -53,7 +59,7 @@ pub struct Record {
     pub role: Role,
     /// the turn it belongs to, from 1 (0 before the trace's first turn)
     pub turn: usize,
-    /// "Request #3", a tool's name, "System prompt"; empty for the user's prompt
+    /// "Request #3", a tool's name, "Initial system prompt", "steering"; empty for the user's prompt
     pub label: String,
     /// one or two lines of what it said or did
     pub text: String,
@@ -175,9 +181,14 @@ pub fn project(trace: &ApiTrace) -> Trajectory {
     let mut turn = 0;
     let mut last_sys: Option<String> = None;
     let mut last_tools: Option<Vec<String>> = None;
+    // the turn's prompt, and whether a request has sent it yet
+    let mut prompt = String::new();
+    let mut prompt_sent = false;
     for (ix, item) in trace.items.iter().enumerate() {
         match item {
             Item::Turn(t) => {
+                prompt = t.user.trim().to_string();
+                prompt_sent = false;
                 turn = turns.last().map_or(0, |h| h.n) + 1;
                 let mut head = TurnHead::new(turn, t.start);
                 head.end = t.end;
@@ -210,13 +221,20 @@ pub fn project(trace: &ApiTrace) -> Trajectory {
                 let tools_changed = tools.is_some() && tools != last_tools;
                 if sys_changed || tools_changed {
                     let text = system_change(trace, last_sys.as_deref(), sys.as_deref().filter(|_| sys_changed), last_tools.as_deref(), tools.as_deref().filter(|_| tools_changed));
-                    let prompt = sys.as_ref().and_then(|h| trace.prompts.get(h)).map(String::as_str).unwrap_or("");
+                    let sys_text = sys.as_ref().and_then(|h| trace.prompts.get(h)).map(String::as_str).unwrap_or("");
+                    // harness's names for the record
+                    let label = match (last_sys.is_none() && last_tools.is_none(), sys_changed, tools_changed) {
+                        (true, ..) => "Initial system prompt",
+                        (false, true, true) => "System prompt and tools updated",
+                        (false, true, false) => "System prompt updated",
+                        (false, false, _) => "Tools updated",
+                    };
                     records.push(Record {
                         at: At::System(ix),
                         role: Role::System,
                         turn,
-                        label: if last_sys.is_none() && last_tools.is_none() { "System prompt".into() } else { "System changed".into() },
-                        hay: format!("system {text}\n{prompt}\n{}", tools.as_deref().unwrap_or(&[]).join(" ")).to_lowercase(),
+                        label: label.into(),
+                        hay: format!("system {text}\n{sys_text}\n{}", tools.as_deref().unwrap_or(&[]).join(" ")).to_lowercase(),
                         text,
                         meta: String::new(),
                         start,
@@ -230,6 +248,28 @@ pub fn project(trace: &ApiTrace) -> Trajectory {
                 }
                 if tools.is_some() {
                     last_tools = tools;
+                }
+
+                // what else came into the prompt, before the request that sent it
+                let new = c.request["new"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+                // what a request adds after the model's last message: the turn's prompt, the tools' results and
+                // anything injected (earlier messages are history a new process sends again)
+                let after = new.iter().rposition(|m| m["role"] == "assistant").map_or(0, |i| i + 1);
+                for (mi, m) in new.iter().enumerate().skip(after) {
+                    let Some((label, text)) = injected(m, &prompt, &mut prompt_sent) else { continue };
+                    records.push(Record {
+                        at: At::Context(ix, mi),
+                        role: Role::Context,
+                        turn,
+                        hay: format!("context {label}\n{text}").to_lowercase(),
+                        label: label.into(),
+                        text: one_line(&text, 400),
+                        meta: String::new(),
+                        start,
+                        end: None,
+                        ttft: None,
+                        live: Live::Done,
+                    });
                 }
 
                 let (live, text) = match (&c.response, &c.error) {
@@ -327,15 +367,54 @@ pub fn project(trace: &ApiTrace) -> Trajectory {
     Trajectory { records, turns, number }
 }
 
-/// "System prompt · 15,060 chars · 17 tools", or what changed: "prompt 15,060 → 15,140 chars · +2 tools, −1".
+/// The message `m` of a request's new part as a CONTEXT record (its producer and text), or None for the turn's
+/// own prompt, a tool's result and the system prompt. The first user message of a turn is its prompt; text
+/// Hermes put around it shows as "added to the prompt".
+fn injected(m: &Value, prompt: &str, prompt_sent: &mut bool) -> Option<(&'static str, String)> {
+    let text = api::content_text(&m["content"]);
+    let text = text.trim();
+    let (label, shown) = match m["role"].as_str().unwrap_or("") {
+        "user" if !*prompt_sent => {
+            *prompt_sent = true;
+            match text.find(prompt).filter(|_| !prompt.is_empty()) {
+                _ if text == prompt => return None,
+                Some(at) => ("added to the prompt", format!("{}\n{}", &text[..at], &text[at + prompt.len()..])),
+                None => ("user message", text.to_string()),
+            }
+        }
+        "user" if text.contains("OUT-OF-BAND USER MESSAGE") => {
+            ("steering", text.lines().filter(|l| !l.starts_with("[OUT-OF-BAND") && !l.starts_with("[/OUT-OF-BAND")).collect::<Vec<_>>().join("\n"))
+        }
+        "user" => ("user message", text.to_string()),
+        "system" if m.get("sys_ref").is_none() => ("system message", text.to_string()),
+        "developer" => ("developer message", text.to_string()),
+        _ => return None,
+    };
+    let shown = shown.trim().to_string();
+    (!shown.is_empty()).then_some((label, shown))
+}
+
+/// What a SYSTEM record says: "14,589 chars · 12 sources · 17 tools" for the first, else what changed:
+/// "Updated: # Hermes runtime environment · Tool added: web_search".
 fn system_change(trace: &ApiTrace, old_sys: Option<&str>, new_sys: Option<&str>, old_tools: Option<&[String]>, new_tools: Option<&[String]>) -> String {
-    let chars = |h: &str| trace.prompts.get(h).map(|p| p.chars().count());
+    let text = |h: &str| trace.prompts.get(h).map(String::as_str);
     let mut parts = vec![];
     match (old_sys, new_sys) {
-        (None, Some(h)) => parts.push(chars(h).map_or("system prompt".into(), |n| format!("{} chars", thousands(n)))),
-        (Some(o), Some(h)) => parts.push(match (chars(o), chars(h)) {
-            (Some(a), Some(b)) => format!("prompt {} → {} chars", thousands(a), thousands(b)),
-            _ => "prompt changed".into(),
+        (None, Some(h)) => parts.push(match text(h) {
+            Some(p) => format!("{} chars · {} sources", thousands(p.chars().count()), prompt_sources(p).len()),
+            None => "system prompt".into(),
+        }),
+        (Some(o), Some(h)) => parts.push(match (text(o), text(h)) {
+            (Some(a), Some(b)) => {
+                let changes = source_changes(a, b);
+                let names = |kind: Change| changes.iter().filter(|c| c.1 == kind).map(|c| c.0.as_str()).collect::<Vec<_>>();
+                [(Change::Updated, "Updated"), (Change::Added, "Added"), (Change::Removed, "Removed")]
+                    .into_iter()
+                    .filter_map(|(kind, word)| Some(names(kind)).filter(|n| !n.is_empty()).map(|n| format!("{word}: {}", n.join(", "))))
+                    .collect::<Vec<_>>()
+                    .join(" · ")
+            }
+            _ => "the prompt changed".into(),
         }),
         _ => {}
     }
@@ -343,16 +422,171 @@ fn system_change(trace: &ApiTrace, old_sys: Option<&str>, new_sys: Option<&str>,
         (None, Some(t)) => parts.push(format!("{} tools", t.len())),
         (Some(o), Some(t)) => {
             let (added, removed) = tool_diff(o, t);
-            parts.push(match (added.len(), removed.len()) {
-                (0, 0) => "tools reordered".into(),
-                (a, 0) => format!("+{a} tool{}: {}", if a == 1 { "" } else { "s" }, added.join(", ")),
-                (0, r) => format!("−{r} tool{}: {}", if r == 1 { "" } else { "s" }, removed.join(", ")),
-                (a, r) => format!("+{a} −{r} tools"),
+            parts.push(match (added.as_slice(), removed.as_slice()) {
+                ([], []) => "Only the order of the tools changed".into(),
+                ([one], []) => format!("Tool added: {one}"),
+                ([], [one]) => format!("Tool removed: {one}"),
+                (a, []) => format!("Added: {}", a.join(", ")),
+                ([], r) => format!("Removed: {}", r.join(", ")),
+                (a, r) => format!("{} added, {} removed", a.len(), r.len()),
             });
         }
         _ => {}
     }
+    parts.retain(|p| !p.is_empty());
     parts.join(" · ")
+}
+
+/// The system prompt cut into its sources, the way harness shows a prompt by source: a markdown heading line
+/// (`#` to `###`) starts one and names it; Hermes's lines that stand alone ("Active Hermes profile: …",
+/// "Conversation started: …") are sources of their own; what comes before the first is "identity". A heading
+/// in fenced code or in an XML-like block (`<available_skills>` … `</available_skills>`) doesn't cut. The
+/// heading line is the source's name and not part of its text; nothing else is left out.
+pub fn prompt_sources(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, Vec<&str>)> = vec![("identity".into(), vec![])];
+    let (mut fence, mut block): (bool, Option<String>) = (false, None);
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            fence = !fence;
+        }
+        if !fence {
+            if let Some(tag) = &block {
+                if t.contains(&format!("</{tag}>")) {
+                    block = None;
+                }
+            } else {
+                let heading = ["# ", "## ", "### "].iter().any(|h| line.starts_with(h));
+                let name = if heading {
+                    Some(line.trim().to_string())
+                } else if line.starts_with("Active Hermes profile:") {
+                    Some("profile".into())
+                } else if line.starts_with("Conversation started:") {
+                    Some("timestamp".into())
+                } else {
+                    None
+                };
+                if let Some(name) = name {
+                    out.push((name, if heading { vec![] } else { vec![line] }));
+                    continue;
+                }
+                // an XML-like block opens at the start of a line: `<name>` or `<name attr="…">`, closed by `</name>`
+                // on a later line (a placeholder such as `<their message>` has no closing tag and opens nothing)
+                if let Some(tag) = t.strip_prefix('<').and_then(|r| r.split(['>', ' ']).next()).filter(|n| !n.is_empty() && n.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')) {
+                    let close = format!("</{tag}>");
+                    if t.contains('>') && !t.contains(&close) && text.contains(&close) {
+                        block = Some(tag.to_string());
+                    }
+                }
+            }
+        }
+        out.last_mut().unwrap().1.push(line);
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    out.into_iter()
+        .map(|(name, lines)| (name, lines.join("\n").trim_matches('\n').to_string()))
+        .filter(|(name, text)| !text.is_empty() || name.starts_with('#'))
+        .map(|(name, text)| {
+            let n = seen.entry(name.clone()).or_insert(0);
+            *n += 1;
+            (if *n == 1 { name } else { format!("{name} ({n})") }, text)
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Change {
+    Added,
+    Updated,
+    Removed,
+}
+
+impl Change {
+    pub fn word(self) -> &'static str {
+        match self {
+            Change::Added => "Added",
+            Change::Updated => "Updated",
+            Change::Removed => "Removed",
+        }
+    }
+}
+
+/// The sources that differ between two prompts, in the new prompt's order (removed ones last): (name, how,
+/// old text, new text).
+pub fn source_changes(old: &str, new: &str) -> Vec<(String, Change, String, String)> {
+    let (a, b) = (prompt_sources(old), prompt_sources(new));
+    let mut out = vec![];
+    for (name, text) in &b {
+        match a.iter().find(|(n, _)| n == name) {
+            None => out.push((name.clone(), Change::Added, String::new(), text.clone())),
+            Some((_, old)) if old != text => out.push((name.clone(), Change::Updated, old.clone(), text.clone())),
+            Some(_) => {}
+        }
+    }
+    for (name, text) in &a {
+        if !b.iter().any(|(n, _)| n == name) {
+            out.push((name.clone(), Change::Removed, text.clone(), String::new()));
+        }
+    }
+    out
+}
+
+/// `a` → `b` line by line, as a unified diff's lines: ' ' kept, '-' removed, '+' added, and "@@ -l,n +l,n @@"
+/// before each hunk, with `context` kept lines around the changes. Empty when they are equal.
+pub fn line_diff(a: &str, b: &str, context: usize) -> Vec<String> {
+    let (x, y): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let (n, m) = (x.len(), y.len());
+    // (kind, line in a, line in b), 0-based
+    let mut ops: Vec<(char, usize, usize)> = vec![];
+    if n.saturating_mul(m) > 4_000_000 {
+        ops.extend((0..n).map(|i| ('-', i, 0)));
+        ops.extend((0..m).map(|j| ('+', n, j)));
+    } else {
+        // longest common subsequence from the end, then a walk from the start (removals before additions)
+        let w = m + 1;
+        let mut l = vec![0u32; (n + 1) * w];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                l[i * w + j] = if x[i] == y[j] { l[(i + 1) * w + j + 1] + 1 } else { l[(i + 1) * w + j].max(l[i * w + j + 1]) };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n || j < m {
+            if i < n && j < m && x[i] == y[j] {
+                ops.push((' ', i, j));
+                i += 1;
+                j += 1;
+            } else if i < n && (j == m || l[(i + 1) * w + j] >= l[i * w + j + 1]) {
+                ops.push(('-', i, j));
+                i += 1;
+            } else {
+                ops.push(('+', i, j));
+                j += 1;
+            }
+        }
+    }
+    let changed: Vec<usize> = ops.iter().enumerate().filter(|(_, o)| o.0 != ' ').map(|(k, _)| k).collect();
+    let mut out = vec![];
+    let mut k = 0;
+    while k < changed.len() {
+        // a hunk: changes no more than 2 × context kept lines apart
+        let first = changed[k];
+        let mut last = first;
+        while k + 1 < changed.len() && changed[k + 1] - last <= 2 * context + 1 {
+            k += 1;
+            last = changed[k];
+        }
+        k += 1;
+        let (s, e) = (first.saturating_sub(context), (last + context + 1).min(ops.len()));
+        let hunk = &ops[s..e];
+        let old_n = hunk.iter().filter(|o| o.0 != '+').count();
+        let new_n = hunk.iter().filter(|o| o.0 != '-').count();
+        out.push(format!("@@ -{},{old_n} +{},{new_n} @@", hunk[0].1 + 1, hunk[0].2 + 1));
+        for &(kind, i, j) in hunk {
+            out.push(format!("{kind}{}", if kind == '+' { y[j] } else { x[i] }));
+        }
+    }
+    out
 }
 
 fn tool_diff(old: &[String], new: &[String]) -> (Vec<String>, Vec<String>) {
@@ -513,14 +747,21 @@ pub fn lanes(traj: &Trajectory, max_tool_lanes: usize) -> Vec<(usize, usize)> {
 
 // ------------------------------------------------------------------------------------------ the inspector
 
-/// The inspector's tabs for a record.
-pub fn tabs(at: At) -> &'static [&'static str] {
+/// The inspector's tabs for a record. A SYSTEM record has an Update tab unless it is the trace's first prompt.
+pub fn tabs(trace: &ApiTrace, at: At) -> Vec<&'static str> {
     match at {
-        At::Call(_) => &["Response", "Request", "System", "Timing"],
-        At::Run(..) => &["Result", "Timing"],
-        At::User(_) => &["Prompt"],
-        At::System(_) => &["Update", "System prompt", "Tools"],
+        At::Call(_) => vec!["Response", "Request", "System", "Timing"],
+        At::Run(..) => vec!["Result", "Timing"],
+        At::User(_) => vec!["Prompt"],
+        At::System(ix) if first_prompt(trace, ix) => vec!["System prompt", "Tools"],
+        At::System(_) => vec!["Update", "System prompt", "Tools"],
+        At::Context(..) => vec!["Message", "Raw"],
     }
+}
+
+/// No request before the call `ix` sent a prompt or tools.
+fn first_prompt(trace: &ApiTrace, ix: usize) -> bool {
+    previous_call(trace, ix).is_none_or(|b| prompt_at(trace, b).is_none() && tools_at(trace, b).is_none())
 }
 
 /// The header of the inspector: ("REQUEST #3", "Turn 1 · deepseek-v4-pro · 2.77s").
@@ -539,7 +780,11 @@ pub fn title(trace: &ApiTrace, traj: &Trajectory, at: At) -> (String, String) {
         }
         At::Run(..) => (format!("TOOL {}", rec.map(|r| r.label.to_uppercase()).unwrap_or_default()), join(vec![turn, took])),
         At::User(_) => ("USER".into(), turn),
-        At::System(_) => ("SYSTEM".into(), join(vec![turn, rec.map(|r| r.text.clone()).unwrap_or_default()])),
+        At::System(_) => ("SYSTEM".into(), join(vec![turn, rec.map(|r| r.label.clone()).unwrap_or_default()])),
+        At::Context(ix, _) => {
+            let sent = traj.number.get(&ix).map(|n| format!("sent with Request #{n}")).unwrap_or_default();
+            ("CONTEXT".into(), join(vec![turn, rec.map(|r| r.label.clone()).unwrap_or_default(), sent]))
+        }
     }
 }
 
@@ -552,6 +797,7 @@ pub fn sections(trace: &ApiTrace, traj: &Trajectory, at: At, tab: usize) -> Vec<
     };
     let rec = traj.find(at).map(|i| &traj.records[i]);
     let run = |ix: usize, ri: usize| call(ix).and_then(|c| c.runs.get(ri));
+    let tab_name = tabs(trace, at).get(tab).copied().unwrap_or("");
     match at {
         At::Call(ix) => call(ix).map(|c| match tab {
             0 => {
@@ -566,10 +812,34 @@ pub fn sections(trace: &ApiTrace, traj: &Trajectory, at: At, tab: usize) -> Vec<
                 out
             }
             1 => trace.request_sections(c),
-            2 => system_sections(trace, ix, 3),
+            2 => system_sections(trace, ix, Sys::All),
             _ => call_timing(trace, traj, ix, c),
         }),
-        At::System(ix) => Some(system_sections(trace, ix, tab)),
+        At::System(ix) => Some(system_sections(
+            trace,
+            ix,
+            match tab_name {
+                "Update" => Sys::Update,
+                "Tools" => Sys::Tools,
+                _ => Sys::Prompt,
+            },
+        )),
+        At::Context(ix, mi) => call(ix).and_then(|c| c.request["new"].get(mi)).map(|m| match tab_name {
+            "Raw" => vec![Section::new(Mono, "the message as sent", serde_json::to_string_pretty(m).unwrap_or_default(), 400)],
+            _ => {
+                let label = rec.map(|r| r.label.as_str()).unwrap_or("");
+                let mut out = vec![Section::new(Note, "", context_note(label), 0)];
+                let mut prompt_sent = false;
+                let prompt = trace.items[..ix].iter().rev().find_map(|i| if let Item::Turn(t) = i { Some(t.user.trim().to_string()) } else { None }).unwrap_or_default();
+                // the injected part only, as the record shows it
+                let text = match injected(m, &prompt, &mut prompt_sent) {
+                    Some((_, t)) => t,
+                    None => api::content_text(&m["content"]),
+                };
+                out.push(Section::new(Source, format!("{} message", api::str_of(m, "role")), text, 400));
+                out
+            }
+        }),
         At::Run(ix, ri) if tab == 0 => run(ix, ri).map(|run| vec![api::run_section(run)]),
         At::Run(ix, ri) => run(ix, ri).map(|run| {
             let mut lines = vec![];
@@ -625,52 +895,114 @@ fn previous_call(trace: &ApiTrace, ix: usize) -> Option<usize> {
     trace.items[..ix.min(trace.items.len())].iter().rposition(|i| matches!(i, Item::Call(_)))
 }
 
-/// `view`: 0 what changed against the request before, 1 the prompt in force, 2 the tools on offer, 3 all of it.
-fn system_sections(trace: &ApiTrace, ix: usize, view: usize) -> Vec<Section> {
+/// What a CONTEXT record's producer means.
+fn context_note(label: &str) -> String {
+    match label {
+        "steering" => "The user wrote this while the turn ran; Hermes put it after the latest tool results, marked as an out-of-band user message.",
+        "added to the prompt" => "Hermes sent the user's prompt with this added around it.",
+        "system message" => "A system message besides the system prompt.",
+        "developer message" => "A developer message in the conversation.",
+        _ => "A user message that isn't the turn's prompt.",
+    }
+    .to_string()
+}
+
+/// The parts of the system prompt and tools an inspector tab shows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sys {
+    /// what changed against the request before: sources (diffed), then tools added and removed
+    Update,
+    /// the prompt in force, by source
+    Prompt,
+    /// the tools on offer
+    Tools,
+    /// the prompt and the tools, for a request's System tab
+    All,
+}
+
+fn tool_defs_at(trace: &ApiTrace, ix: usize) -> Option<Vec<Value>> {
+    trace.items[..=ix.min(trace.items.len().saturating_sub(1))].iter().rev().find_map(|i| match i {
+        Item::Call(c) => c.request["tool_defs"].as_array().cloned(),
+        Item::Turn(_) => None,
+    })
+}
+
+/// The catalog's rows for `names`: each tool's description and parameters, when the trace has them (the
+/// api-trace plugin writes them with the names since it records `tool_defs`).
+fn tool_rows(names: &[String], defs: Option<&[Value]>) -> Vec<Section> {
+    names
+        .iter()
+        .map(|name| {
+            let def = defs.and_then(|d| d.iter().find(|t| t["name"] == name.as_str()));
+            let description = def.map(|d| api::content_text(&d["description"])).unwrap_or_default();
+            let params = def.map(|d| &d["parameters"]).filter(|p| !p.is_null()).map(|p| serde_json::to_string_pretty(p).unwrap_or_default()).unwrap_or_default();
+            Section::new(Style::Tool, name.clone(), description, 1).detail(params)
+        })
+        .collect()
+}
+
+fn system_sections(trace: &ApiTrace, ix: usize, view: Sys) -> Vec<Section> {
     use Style::*;
     let mut out = vec![];
     let prompt = prompt_at(trace, ix);
     let tools = tools_at(trace, ix).unwrap_or_default();
-    if view == 0 || view == 3 {
+    let defs = tool_defs_at(trace, ix);
+    if view == Sys::Update {
         let before = previous_call(trace, ix);
         let old_prompt = before.and_then(|b| prompt_at(trace, b));
         let old_tools = before.and_then(|b| tools_at(trace, b));
-        let mut lines = vec![];
-        match (old_prompt.map(|p| p.0), prompt.map(|p| p.0)) {
-            (None, Some(_)) => lines.push("the first system prompt of the trace".to_string()),
-            (Some(a), Some(b)) if a != b => lines.push(format!(
-                "the system prompt changed: {} → {} chars",
-                thousands(old_prompt.map_or(0, |p| p.1.chars().count())),
-                thousands(prompt.map_or(0, |p| p.1.chars().count()))
-            )),
-            (Some(_), Some(_)) => lines.push("the system prompt is the one sent before".to_string()),
-            _ => lines.push("no system prompt in the trace yet".to_string()),
-        }
-        match old_tools {
-            None => lines.push(format!("{} tools on offer", tools.len())),
-            Some(old) => {
-                let (added, removed) = tool_diff(&old, &tools);
-                if added.is_empty() && removed.is_empty() {
-                    lines.push(if old == tools { "the same tools as before".into() } else { "the same tools, in another order".into() });
+        match (old_prompt, prompt) {
+            (Some((a, old)), Some((b, new))) if a != b => {
+                out.push(Section::new(Heading, "System message updates", "", 0));
+                if old.is_empty() || new.is_empty() {
+                    out.push(Section::new(Note, "", "The prompt before this one was sent before the trace started: what changed is not known.", 0));
                 }
-                if !added.is_empty() {
-                    lines.push(format!("added: {}", added.join(", ")));
-                }
-                if !removed.is_empty() {
-                    lines.push(format!("removed: {}", removed.join(", ")));
+                for (name, change, old_text, new_text) in source_changes(old, new).into_iter().filter(|_| !old.is_empty() && !new.is_empty()) {
+                    out.push(match change {
+                        Change::Updated => Section::new(Diff, name, line_diff(&old_text, &new_text, 3).join("\n"), 60).label(change.word()),
+                        Change::Added => Section::new(Source, name, new_text, 30).label(change.word()),
+                        Change::Removed => Section::new(Source, name, old_text, 3).label(change.word()),
+                    });
                 }
             }
+            _ => {}
         }
-        out.push(Section::new(Prose, "update", lines.join("\n"), 40));
+        if let Some(old) = old_tools {
+            let (added, removed) = tool_diff(&old, &tools);
+            if !added.is_empty() {
+                out.push(Section::new(Heading, "Added tools", "", 0));
+                out.extend(tool_rows(&added, defs.as_deref()));
+            }
+            if !removed.is_empty() {
+                out.push(Section::new(Heading, "Removed tools", "", 0));
+                let old_defs = before.and_then(|b| tool_defs_at(trace, b));
+                out.extend(tool_rows(&removed, old_defs.as_deref()));
+            }
+            if added.is_empty() && removed.is_empty() && old != tools {
+                out.push(Section::new(Note, "", "Only the order of the tools changed.", 0));
+            }
+        }
+        if out.is_empty() {
+            out.push(Section::new(Note, "", "The same system prompt and tools as the request before.", 0));
+        }
     }
-    if view == 1 || view == 3 {
+    if view == Sys::Prompt || view == Sys::All {
         match prompt {
-            Some((_, p)) if !p.is_empty() => out.push(Section::new(Mono, format!("system prompt · {} chars", thousands(p.chars().count())), p, if view == 1 { 400 } else { 6 })),
-            _ => out.push(Section::new(Prose, "system prompt", "(sent before the trace started)", 2)),
+            Some((_, p)) if !p.is_empty() => {
+                let sources = prompt_sources(p);
+                out.push(Section::new(Note, "", format!("{} chars in {} sources, sent whole with every request. A source here is a part of the prompt under its own heading.", thousands(p.chars().count()), sources.len()), 0));
+                out.extend(sources.into_iter().map(|(name, text)| Section::new(Source, name, text, if view == Sys::All { 6 } else { 24 })));
+            }
+            _ => out.push(Section::new(Note, "", "No system prompt in the trace for this request: it was sent before the trace started.", 0)),
         }
     }
-    if view == 2 || view == 3 {
-        out.push(Section::new(Mono, format!("tools on offer · {}", tools.len()), tools.join("\n"), if view == 2 { 400 } else { 6 }));
+    if view == Sys::Tools || view == Sys::All {
+        if view == Sys::All {
+            out.push(Section::new(Heading, format!("Tools · {}", tools.len()), "", 0));
+        } else {
+            out.push(Section::new(Note, "", format!("{} tools on offer{}", tools.len(), if defs.is_none() { " (the trace has their names only)" } else { "" }), 0));
+        }
+        out.extend(tool_rows(&tools, defs.as_deref()));
     }
     out
 }
@@ -789,20 +1121,20 @@ mod tests {
             rows,
             [
                 (Role::User, 1, "", Live::Done),
-                (Role::System, 1, "System prompt", Live::Done),
+                (Role::System, 1, "Initial system prompt", Live::Done),
                 (Role::Assistant, 1, "Request #1", Live::Done),
                 (Role::Tool, 1, "terminal", Live::Done),
                 (Role::Tool, 1, "read_file", Live::Failed),
                 (Role::Assistant, 1, "Request #2", Live::Done),
                 (Role::User, 2, "", Live::Done),
-                (Role::System, 2, "System changed", Live::Done),
+                (Role::System, 2, "System prompt and tools updated", Live::Done),
                 (Role::Assistant, 2, "Request #3", Live::Running),
             ]
         );
         assert_eq!(traj.records[2].text, "calls terminal, read_file");
         assert_eq!(traj.records[4].text, "a.md → no such file");
         assert_eq!(traj.records[5].text, "It has a.md.");
-        assert_eq!(traj.records[7].text, "prompt 7 → 11 chars · +1 −1 tools");
+        assert_eq!(traj.records[7].text, "Updated: identity · 1 added, 1 removed");
         // in flight: a start, no end, no made-up duration
         assert_eq!((traj.records[8].start, traj.records[8].end), (Some(4000.01), None));
         assert_eq!(traj.turns[0].summary(), "2 requests · 2 tools (1 failed) · 3.70s · in 2.1k (1.9k cached) · out 25");
@@ -827,6 +1159,38 @@ mod tests {
     }
 
     #[test]
+    fn a_prompt_reads_by_source() {
+        let p = "You are Hermes.\n\n# Finishing the job\nDo it, wrapped as:\n<their message>\n\n## Skills\n<available_skills>\n# not a heading here\n</available_skills>\n\nActive Hermes profile: default.\n\nConversation started: Tuesday\nModel: m\n\n# Hermes runtime environment\n\nHost: macOS";
+        let names: Vec<String> = prompt_sources(p).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["identity", "# Finishing the job", "## Skills", "profile", "timestamp", "# Hermes runtime environment"]);
+        assert_eq!(prompt_sources(p)[2].1, "<available_skills>\n# not a heading here\n</available_skills>");
+        let changes = source_changes(p, &p.replace("Host: macOS", "Host: Linux").replace("Do it,", "Do it well,"));
+        let changed: Vec<(&str, Change)> = changes.iter().map(|c| (c.0.as_str(), c.1)).collect();
+        assert_eq!(changed, [("# Finishing the job", Change::Updated), ("# Hermes runtime environment", Change::Updated)]);
+        let d = line_diff("a\nb\nc\nd\ne\nf\ng\nh\ni\nj", "a\nb\nc\nd\nE\nf\ng\nh\ni\nj", 1);
+        assert_eq!(d, ["@@ -4,3 +4,3 @@", " d", "-e", "+E", " f"]);
+        assert!(line_diff("same", "same", 3).is_empty());
+    }
+
+    #[test]
+    fn injected_messages_are_context_records() {
+        let mut t = ApiTrace::default();
+        for l in [
+            r#"{"ev":"turn_start","t":1.0,"user":"fix it"}"#,
+            r#"{"ev":"api_req","t":1.1,"req":"a:api:1","n":1,"sys_hash":"h","sys":"S","new":[{"role":"system","sys_ref":"h"},{"role":"user","content":"fix it"}]}"#,
+            r#"{"ev":"api_res","t":2.0,"req":"a:api:1","duration":0.9,"finish":"tool_calls","tool_calls":[{"function":{"name":"terminal"}}]}"#,
+            r#"{"ev":"api_req","t":2.1,"req":"a:api:2","n":2,"sys_hash":"h","new":[{"role":"assistant","content":""},{"role":"tool","content":"ok"},{"role":"user","content":"[OUT-OF-BAND USER MESSAGE — a direct message]\nuse the other file\n[/OUT-OF-BAND USER MESSAGE]"}]}"#,
+        ] {
+            t.apply(l);
+        }
+        let traj = project(&t);
+        let rows: Vec<(Role, &str, &str)> = traj.records.iter().map(|r| (r.role, r.label.as_str(), r.text.as_str())).collect();
+        assert_eq!(rows[3], (Role::Context, "steering", "use the other file"));
+        assert_eq!(rows.iter().filter(|r| r.0 == Role::Context).count(), 1);
+        assert_eq!(rows[4].1, "Request #2");
+    }
+
+    #[test]
     fn a_request_opens_on_its_tabs() {
         let t = trace();
         let traj = project(&t);
@@ -834,8 +1198,13 @@ mod tests {
         assert!(timing[0].contains("first token    500ms"), "{}", timing[0]);
         assert!(timing[0].contains("speed          13 tokens/s"), "{}", timing[0]);
         assert!(timing[2].contains("requests       1–1"));
-        let update = &sections(&t, &traj, At::System(4), 0)[0].body;
-        assert!(update.contains("7 → 11 chars") && update.contains("added: web_search") && update.contains("removed: read_file"), "{update}");
+        let update: Vec<(Style, String, String, String)> = sections(&t, &traj, At::System(4), 0).into_iter().map(|s| (s.style, s.title, s.label, s.body)).collect();
+        let titles: Vec<&str> = update.iter().map(|u| u.1.as_str()).collect();
+        assert_eq!(titles, ["System message updates", "identity", "Added tools", "web_search", "Removed tools", "read_file"]);
+        assert_eq!((update[1].0, update[1].2.as_str()), (Style::Diff, "Updated"));
+        assert_eq!(update[1].3, "@@ -1,1 +1,1 @@\n-You are\n+You are now");
+        // the first prompt of the trace has no Update tab
+        assert_eq!(tabs(&t, At::System(1)), ["System prompt", "Tools"]);
         assert_eq!(title(&t, &traj, At::Call(2)).0, "REQUEST #2");
     }
 }
