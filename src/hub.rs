@@ -65,6 +65,12 @@ pub struct Hub {
     /// this window's binary, as started: a new build put there offers a restart
     exe: Option<std::path::PathBuf>,
     pub new_build: bool,
+    /// the service's protocol version, from its Hello (0 until then)
+    pub service_version: u32,
+    /// the tree's SESSIONS section folded, the same in every session's view
+    pub sessions_folded: bool,
+    /// the tree hidden (Ctrl+Shift+B), the main pane across the window
+    pub tree_hidden: bool,
 }
 
 /// What tells builds apart: the file's inode and mtime (an install replaces the file).
@@ -128,6 +134,9 @@ impl Hub {
             listed: false,
             exe,
             new_build: false,
+            service_version: 0,
+            sessions_folded: false,
+            tree_hidden: false,
         }
     }
 
@@ -160,6 +169,9 @@ impl Hub {
             listed: true,
             exe: None,
             new_build: std::env::var_os("SHOT_NEW_BUILD").is_some(),
+            service_version: crate::proto::VERSION,
+            sessions_folded: false,
+            tree_hidden: false,
         }
     }
 
@@ -201,7 +213,7 @@ impl Hub {
                 self.out = None;
                 self.conn = Conn::Down(why);
             }
-            Incoming::Msg(FromService::Hello { .. }) => {}
+            Incoming::Msg(FromService::Hello { version, .. }) => self.service_version = version,
             Incoming::Msg(FromService::Sessions { mut list }) => {
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));

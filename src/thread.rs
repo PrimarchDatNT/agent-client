@@ -61,6 +61,21 @@ pub struct Thread {
     pub title: Option<String>,
     /// the agent's settings as it reports them: (category, current choice), e.g. ("model", "DeepSeek · v4-pro")
     pub config: Vec<(String, String)>,
+    /// the same options whole, for the pickers
+    pub options: Vec<ConfigOption>,
+}
+
+/// A session config option the agent offers (ACP `configOptions`, type "select").
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigOption {
+    pub id: String,
+    pub name: String,
+    /// "thought_level", "model", "mode", or empty
+    pub category: String,
+    /// the current value
+    pub value: String,
+    /// (value, name)
+    pub choices: Vec<(String, String)>,
 }
 
 impl Thread {
@@ -152,6 +167,7 @@ impl Thread {
                     .and_then(|o| o.as_array())
                     .map(|opts| opts.iter().filter_map(config_choice).collect())
                     .unwrap_or_default();
+                self.options = v.get("configOptions").and_then(|o| o.as_array()).map(|opts| opts.iter().filter_map(config_option).collect()).unwrap_or_default();
                 None
             }
             _ => None,
@@ -246,6 +262,35 @@ fn config_choice(o: &serde_json::Value) -> Option<(String, String)> {
     Some((key, name))
 }
 
+fn config_option(o: &serde_json::Value) -> Option<ConfigOption> {
+    let s = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    if o.get("type").and_then(|t| t.as_str()).is_some_and(|t| t != "select") {
+        return None;
+    }
+    let choices: Vec<(String, String)> = o
+        .get("options")?
+        .as_array()?
+        .iter()
+        // grouped choices ({name, group, options: [..]}) are listed one after another
+        .flat_map(|c| match c.get("options").and_then(|g| g.as_array()) {
+            Some(group) => group.iter().collect::<Vec<_>>(),
+            None => vec![c],
+        })
+        .filter_map(|c| {
+            let value = s(c, "value")?;
+            Some((value.clone(), s(c, "name").unwrap_or(value)))
+        })
+        .collect();
+    let id = s(o, "id")?;
+    Some(ConfigOption {
+        name: s(o, "name").unwrap_or_else(|| id.clone()),
+        category: s(o, "category").unwrap_or_default(),
+        value: s(o, "currentValue").unwrap_or_default(),
+        id,
+        choices,
+    })
+}
+
 fn pretty(v: &serde_json::Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
 }
@@ -288,5 +333,23 @@ mod tests {
         t.apply(SessionUpdate::ToolCallUpdate(done));
         let Entry::Tool(tool) = &t.entries[0] else { panic!() };
         assert_eq!((tool.input.as_str(), tool.output.as_str()), ("ls -1", "a.txt\nb.txt"));
+    }
+
+    #[test]
+    fn config_options_keep_their_choices() {
+        // as Hermes sends it after session/new
+        let u: SessionUpdate = serde_json::from_value(serde_json::json!({"sessionUpdate": "config_option_update", "configOptions": [
+            {"id": "model", "name": "Model", "category": "model", "type": "select", "currentValue": "deepseek:deepseek-v4-pro",
+             "options": [{"name": "DeepSeek · deepseek-flash", "value": "deepseek:deepseek-flash"}, {"name": "DeepSeek · deepseek-v4-pro", "value": "deepseek:deepseek-v4-pro"}]},
+            {"id": "reasoning_effort", "name": "Reasoning effort", "category": "thought_level", "type": "select", "currentValue": "default",
+             "options": [{"group": "g", "name": "Levels", "options": [{"name": "Default", "value": "default"}, {"name": "High", "value": "high"}]}]}
+        ]}))
+        .unwrap();
+        let mut t = Thread::default();
+        t.apply(u);
+        assert_eq!(t.config, [("model".to_string(), "DeepSeek · deepseek-v4-pro".to_string()), ("thought_level".to_string(), "default".to_string())]);
+        assert_eq!(t.options.len(), 2);
+        assert_eq!((t.options[1].id.as_str(), t.options[1].value.as_str()), ("reasoning_effort", "default"));
+        assert_eq!(t.options[1].choices, [("default".to_string(), "Default".to_string()), ("high".to_string(), "High".to_string())]);
     }
 }

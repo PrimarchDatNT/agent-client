@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, Implementation, InitializeRequest, NewSessionRequest, PermissionOptionId,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionNotification, SessionUpdate, TextContent,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, Implementation, InitializeRequest, NewSessionRequest,
+    PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
 use agent_client_protocol::{AcpAgent, Agent, LineDirection, Responder, V1};
 use async_channel::{Receiver, Sender};
@@ -49,6 +49,15 @@ pub enum Event {
     Prompt(String),
     /// a permission request answered: the option's name, or "cancelled"
     Answered { id: u64, label: String },
+    /// the agent's settings on its machine, as the service read them (`proto::ToService::AgentSettings`):
+    /// ("compression.threshold", "0.5") pairs, or why they couldn't be read or set
+    Settings {
+        values: Vec<(String, String)>,
+        #[serde(default)]
+        error: String,
+    },
+    /// something the client did that failed, for the chat (a config option the agent refused)
+    Failed(String),
 }
 
 #[derive(Debug)]
@@ -57,6 +66,8 @@ pub enum Command {
     Cancel,
     /// the chosen option, or None to cancel the request
     Permission(u64, Option<PermissionOptionId>),
+    /// a session config option's id and the value picked
+    SetConfig(String, String),
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Responder<RequestPermissionResponse, V1>>>>;
@@ -118,11 +129,17 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
                 )
                 .block_task()
                 .await?;
-            let session = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?.session_id;
+            let opened = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
+            let session = opened.session_id;
             let agent = init.agent_info.map(|a| a.name).unwrap_or_else(|| "agent".into());
             // dropped with this future, when the session closes or the agent exits
             let _trace = follow.as_ref().and_then(|args| crate::api::follow(args, &session.to_string(), events.clone()));
             let _ = events.send(Event::Ready { agent, session: session.to_string() }).await;
+            // the session's config options come with it (Hermes sends its first update only after a prompt):
+            // logged as that update, so the pickers show from the start
+            if let Some(options) = opened.config_options.filter(|o| !o.is_empty()) {
+                let _ = events.send(Event::Update(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)))).await;
+            }
 
             while let Ok(cmd) = commands.recv().await {
                 match cmd {
@@ -140,6 +157,23 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
                         })?;
                     }
                     Command::Cancel => cx.send_notification(CancelNotification::new(session.clone()))?,
+                    Command::SetConfig(id, value) => {
+                        let (cx2, sid, ev) = (cx.clone(), session.clone(), events.clone());
+                        cx.spawn(async move {
+                            let request = SetSessionConfigOptionRequest::new(sid, id.clone(), value.as_str());
+                            // the reply holds every option as it is now: logged as the update it amounts to (an
+                            // agent that sends one itself as well changes nothing by it); an empty one says nothing
+                            let ev2 = match cx2.send_request(request).block_task().await {
+                                Ok(r) if r.config_options.is_empty() => None,
+                                Ok(r) => Some(Event::Update(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(r.config_options)))),
+                                Err(e) => Some(Event::Failed(format!("{id} = {value}: {e}"))),
+                            };
+                            if let Some(e) = ev2 {
+                                let _ = ev.send(e).await;
+                            }
+                            Ok(())
+                        })?;
+                    }
                     Command::Permission(id, choice) => {
                         if let Some(responder) = pending.lock().unwrap().remove(&id) {
                             let outcome = match choice {

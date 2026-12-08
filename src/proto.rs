@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -30,6 +30,16 @@ pub enum ToService {
     Permission { sid: String, id: u64, option: Option<String>, label: String },
     /// end the session: its agent process stops
     Close { sid: String },
+    /// one of the session's config options as the agent offers them (ACP `session/set_config_option`): the
+    /// reasoning effort, the model, the edit policy; the options come back as a config update (v2)
+    SetConfig { sid: String, id: String, value: String },
+    /// settings the agent keeps on its machine, outside the session (Hermes: `hermes config set KEY VALUE` for
+    /// each pair, none to only read): the compression section is read back and logged as `Event::Settings` (v2)
+    AgentSettings {
+        sid: String,
+        #[serde(default)]
+        set: Vec<(String, String)>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

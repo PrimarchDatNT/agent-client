@@ -25,7 +25,7 @@ use crate::hub::{Conn, Hub};
 use crate::proto::{SessionInfo, Status, ToService, now_ms};
 use crate::api::{ApiTrace, CallState, Item, Style};
 use crate::style::*;
-use crate::thread::{Entry, Thread};
+use crate::thread::{ConfigOption, Entry, Thread};
 use crate::trajectory::{At, Trajectory};
 
 mod ledger;
@@ -112,6 +112,15 @@ pub struct ChatView {
     traj_q: String,
     /// the tree's sections folded: API calls, protocol
     folded: [bool; 2],
+    /// the session card's details folded (a click on its row)
+    details_folded: bool,
+    /// a picker opened as a list (one with many choices), by option id
+    open_option: Option<String>,
+    /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
+    /// couldn't be read or set; a change on its way
+    settings: Vec<(String, String)>,
+    settings_error: String,
+    settings_saving: bool,
     tree_scroll: ScrollHandle,
     inspect_scroll: ScrollHandle,
     input: Entity<TextareaState>,
@@ -211,6 +220,11 @@ impl ChatView {
             traj_query,
             traj_q: String::new(),
             folded: [false, false],
+            details_folded: false,
+            open_option: None,
+            settings: vec![],
+            settings_error: String::new(),
+            settings_saving: false,
             tree_scroll: ScrollHandle::new(),
             inspect_scroll: ScrollHandle::new(),
             input,
@@ -391,6 +405,17 @@ impl ChatView {
                 let c = self.thread.push(Entry::Notice(format!("connection closed: {why}")));
                 self.changed(c);
             }
+            Event::Settings { values, error } => {
+                self.settings_saving = false;
+                if !values.is_empty() {
+                    self.settings = values;
+                }
+                self.settings_error = error;
+            }
+            Event::Failed(why) => {
+                let c = self.thread.push(Entry::Notice(why));
+                self.changed(c);
+            }
             Event::Api(line) => {
                 let follow = self.tree_at_bottom();
                 if let Some(c) = self.api.apply(&line) {
@@ -518,6 +543,64 @@ impl ChatView {
         cx.notify();
     }
 
+    fn setting(&self, key: &str) -> Option<&str> {
+        self.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Hermes's automatic compaction: None until read, then Some(None) when it is off, else the threshold.
+    fn compaction(&self) -> Option<Option<f64>> {
+        let enabled = self.setting("compression.enabled")?;
+        if enabled != "true" {
+            return Some(None);
+        }
+        Some(Some(self.setting("compression.threshold").and_then(|t| t.parse().ok()).unwrap_or(0.5)))
+    }
+
+    /// Turns Hermes's automatic compaction off, or on at a threshold (`hermes config set` where the agent runs).
+    fn set_compaction(&mut self, to: Option<f64>, cx: &mut Context<Self>) {
+        let mut set = vec![];
+        match to {
+            None => set.push(("compression.enabled".to_string(), "false".to_string())),
+            Some(t) => {
+                if self.setting("compression.enabled") != Some("true") {
+                    set.push(("compression.enabled".to_string(), "true".to_string()));
+                }
+                set.push(("compression.threshold".to_string(), format!("{t}")));
+            }
+        }
+        self.settings_saving = true;
+        self.tell(ToService::AgentSettings { sid: self.sid.clone(), set }, cx);
+        cx.notify();
+    }
+
+    fn set_option(&mut self, id: String, value: String, cx: &mut Context<Self>) {
+        self.open_option = None;
+        self.tell(ToService::SetConfig { sid: self.sid.clone(), id, value }, cx);
+        cx.notify();
+    }
+
+    /// The service runs a build from before the pickers (it can't set options or settings).
+    fn service_too_old(&self, cx: &App) -> bool {
+        self.hub_entity().is_some_and(|h| {
+            let v = h.read(cx).service_version;
+            v > 0 && v < 2
+        })
+    }
+
+    fn tree_hidden(&self, cx: &App) -> bool {
+        self.hub_entity().is_some_and(|h| h.read(cx).tree_hidden)
+    }
+
+    fn toggle_tree(&mut self, cx: &mut Context<Self>) {
+        if let Some(h) = self.hub_entity() {
+            h.update(cx, |h, cx| {
+                h.tree_hidden = !h.tree_hidden;
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
     fn model(&self) -> (String, String) {
         let get = |k: &str| self.thread.config.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone()).unwrap_or_default();
         (get("model"), get("thought_level"))
@@ -569,14 +652,27 @@ impl ChatView {
                     .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
                     .child("+")
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        // not a click on the header too: that folds the section
+                        cx.stop_propagation();
                         if let Some(h) = this.hub_entity() {
                             h.update(cx, |h, cx| h.new_session(cx));
                         }
                     }));
-                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, None).child(add));
-                for (i, (info, place, folder)) in rows.into_iter().enumerate() {
-                    let last = i + 1 == n;
-                    col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(&info, place, folder, last, cx) });
+                let folded = hub.read(cx).sessions_folded;
+                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some(h) = this.hub_entity() {
+                        h.update(cx, |h, cx| {
+                            h.sessions_folded = !h.sessions_folded;
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                })));
+                if !folded {
+                    for (i, (info, place, folder)) in rows.into_iter().enumerate() {
+                        let last = i + 1 == n;
+                        col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(&info, place, folder, last, cx) });
+                    }
                 }
             }
             None => col = col.child(section_header("tree-session", "SESSION".into(), None, None)).child(self.session_card(true, cx)),
@@ -674,11 +770,18 @@ impl ChatView {
             facts.push(effort);
         }
         facts.push(format!("{prompts} prompt{}", if prompts == 1 { "" } else { "s" }));
+        let folded = self.details_folded;
         let row = h_flex()
+            .id("session-card-row")
             .h(px(SESSION_H))
             .gap(px(12.))
             .pl(px(7.))
             .pr(px(10.))
+            .cursor_pointer()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.details_folded = !this.details_folded;
+                cx.notify();
+            }))
             .child(match crate::icons::session(&self.cwd, &topic_of, folder.as_ref(), cx) {
                 Some(i) => papirus(i, 34.),
                 None => icon_box(">_", ACCENT, 34.),
@@ -692,7 +795,8 @@ impl ChatView {
                         h_flex()
                             .gap(px(8.))
                             .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).text_color(c(FG_STRONG)).child(title))
-                            .when_some(pill, |d, p| d.child(pill_el(p, pill_color))),
+                            .when_some(pill, |d, p| d.child(pill_el(p, pill_color)))
+                            .child(div().flex_none().w(px(10.)).text_size(px(9.)).text_color(c(HEADER)).child(if folded { "▶" } else { "▼" })),
                     )
                     .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(self.place.clone())),
             );
@@ -707,12 +811,26 @@ impl ChatView {
         if let Some((used, size)) = self.thread.usage {
             let frac = if size == 0 { 0. } else { (used as f32 / size as f32).clamp(0., 1.) };
             let color = if frac < 0.5 { FG_MUTED } else if frac < 0.8 { WAIT } else { DANGER };
+            // where Hermes compacts by itself, marked on the bar
+            let mark = self.compaction().flatten().map(|t| compact_at(t, size) as f32);
             details = details.child(
                 h_flex()
                     .gap(px(10.))
-                    .child(div().flex_1().h(px(6.)).rounded(px(3.)).bg(c(BORDER)).child(div().h_full().w(gpui::relative(frac.max(0.004))).rounded(px(3.)).bg(c(color))))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(6.))
+                            .relative()
+                            .rounded(px(3.))
+                            .bg(c(BORDER))
+                            .child(div().h_full().w(gpui::relative(frac.max(0.004))).rounded(px(3.)).bg(c(color)))
+                            .when_some(mark, |d, m| d.child(div().absolute().top(px(-3.)).h(px(12.)).w(px(2.)).left(gpui::relative(m.clamp(0., 1.))).bg(c(FG_MUTED)))),
+                    )
                     .child(div().text_size(px(12.)).text_color(c(color)).child(format!("{}k / {}", (used + 500) / 1000, tokens_short(size)))),
             );
+        }
+        if let Some(settings) = self.settings_el(cx) {
+            details = details.child(settings);
         }
         if let Some(turn) = &self.turn {
             details = details.child(div().truncate().text_size(px(11.5)).text_color(c(FG_DIM)).child(format!("last turn · {turn}")));
@@ -720,6 +838,14 @@ impl ChatView {
         let mut buttons = h_flex().gap(px(5.)).flex_wrap();
         if self.state == State::Running {
             buttons = buttons.child(button("stop", "Stop", DANGER, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))));
+        }
+        // Hermes's /compress: the conversation summed up now, whatever the threshold
+        if self.state == State::Ready && (self.compaction().is_some() || !self.thread.options.is_empty()) {
+            buttons = buttons.child(button("compact-now", "Compact now", FG, false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if this.state == State::Ready && this.connected(cx) {
+                    this.send("/compress".into(), cx);
+                }
+            })));
         }
         if !self.session.is_empty() {
             let id = self.session.clone();
@@ -760,9 +886,168 @@ impl ChatView {
                     .border_color(ca(ACCENT, 0.65))
                     .bg(ca(ACCENT, 0.12))
                     .child(row)
-                    .child(details),
+                    .when(!folded, |d| d.child(details)),
             )
             .into_any_element()
+    }
+
+    /// The agent's pickers (reasoning effort, model, edit policy: its ACP config options) and Hermes's automatic
+    /// compaction, as rows of chips in the session card.
+    fn settings_el(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.hub.is_none() && self.thread.options.is_empty() && self.settings.is_empty() {
+            return None;
+        }
+        if self.service_too_old(cx) {
+            return Some(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(c(WAIT))
+                    .whitespace_normal()
+                    .child("Effort and auto compact need a newer agent service: the running one is an older build. It is replaced when it restarts, a minute after its last session and window close.")
+                    .into_any_element(),
+            );
+        }
+        let idle = self.state == State::Ready;
+        let mut col = v_flex().gap(px(6.));
+        let rank = |o: &ConfigOption| match o.category.as_str() {
+            "thought_level" => 0,
+            "model" => 1,
+            "mode" => 2,
+            _ => 3,
+        };
+        let mut options = self.thread.options.clone();
+        options.sort_by_key(rank);
+        for o in options {
+            let label = match o.category.as_str() {
+                "thought_level" => "Effort".to_string(),
+                "model" => "Model".to_string(),
+                _ => o.name.clone(),
+            };
+            let short = |name: &str| name.rsplit(" · ").next().unwrap_or(name).to_string();
+            let current = o.choices.iter().find(|(v, _)| *v == o.value).map(|(_, n)| short(n)).unwrap_or_else(|| o.value.clone());
+            let chips: Vec<AnyElement> = if o.choices.len() > 10 {
+                // many choices: the current one, opening the list under it
+                let open = self.open_option.as_deref() == Some(o.id.as_str());
+                let id = o.id.clone();
+                let mut v = vec![
+                    chip(SharedString::from(format!("opt-{}", o.id)), format!("{current} {}", if open { "▴" } else { "▾" }), open, idle)
+                        .when(idle, |d| {
+                            d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.open_option = if this.open_option.as_deref() == Some(id.as_str()) { None } else { Some(id.clone()) };
+                                cx.notify();
+                            }))
+                        })
+                        .into_any_element(),
+                ];
+                if open {
+                    v.push(
+                        v_flex()
+                            .w_full()
+                            .children(o.choices.iter().map(|(value, name)| {
+                                let (id, value2) = (o.id.clone(), value.clone());
+                                div()
+                                    .id(SharedString::from(format!("opt-{}-{value}", o.id)))
+                                    .px(px(6.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .text_size(px(11.5))
+                                    .text_color(c(if *value == o.value { ACCENT } else { FG }))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c(SEL_OFF)))
+                                    .child(short(name))
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_option(id.clone(), value2.clone(), cx)))
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                v
+            } else {
+                o.choices
+                    .iter()
+                    .map(|(value, name)| {
+                        let on = *value == o.value;
+                        let (id, value2) = (o.id.clone(), value.clone());
+                        chip(SharedString::from(format!("opt-{}-{value}", o.id)), short(name), on, idle)
+                            .when(idle && !on, |d| d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_option(id.clone(), value2.clone(), cx))))
+                            .into_any_element()
+                    })
+                    .collect()
+            };
+            col = col.child(setting_row(&label, chips));
+        }
+        // Hermes's automatic compaction: its config where the agent runs, for every session there
+        let hermes = !self.settings.is_empty() || !self.settings_error.is_empty() || self.thread.options.iter().any(|o| o.category == "thought_level");
+        if self.hub.is_some() && hermes {
+            let now = self.compaction();
+            let saving = self.settings_saving;
+            let mut chips: Vec<AnyElement> = vec![];
+            if now.is_some() {
+                let mut levels: Vec<Option<f64>> = vec![None, Some(0.5), Some(0.6), Some(0.7), Some(0.8), Some(0.9)];
+                if let Some(Some(t)) = now
+                    && !levels.iter().flatten().any(|l| (l - t).abs() < 0.005)
+                {
+                    levels.push(Some(t));
+                    levels[1..].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                }
+                for level in levels {
+                    let on = match (now, level) {
+                        (Some(None), None) => true,
+                        (Some(Some(t)), Some(l)) => (t - l).abs() < 0.005,
+                        _ => false,
+                    };
+                    let label = match level {
+                        None => "Off".to_string(),
+                        Some(l) => format!("{}%", (l * 100.).round()),
+                    };
+                    let id = SharedString::from(format!("compact-{}", level.map_or(0, |l| (l * 1000.).round() as u32)));
+                    chips.push(
+                        chip(id, label, on, !saving)
+                            .when(!saving && !on, |d| d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.set_compaction(level, cx))))
+                            .into_any_element(),
+                    );
+                }
+            } else if self.settings_error.is_empty() {
+                chips.push(div().pt(px(3.)).text_size(px(11.5)).text_color(c(FG_DIM)).child("reading…").into_any_element());
+            }
+            if !self.settings_error.is_empty() {
+                chips.push(
+                    chip("compact-retry", "Retry".into(), false, !saving)
+                        .when(!saving, |d| {
+                            d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.settings_saving = true;
+                                this.tell(ToService::AgentSettings { sid: this.sid.clone(), set: vec![] }, cx);
+                                cx.notify();
+                            }))
+                        })
+                        .into_any_element(),
+                );
+            }
+            col = col.child(setting_row("Compact", chips));
+            let size = self.thread.usage.map(|u| u.1).unwrap_or(0);
+            let (note, color) = if !self.settings_error.is_empty() {
+                (self.settings_error.clone(), DANGER)
+            } else if saving {
+                ("saving…".to_string(), FG_DIM)
+            } else {
+                match now {
+                    None => (String::new(), FG_DIM),
+                    Some(None) => ("Off: the context grows until the window is full; Compact now runs /compress.".to_string(), FG_DIM),
+                    Some(Some(t)) => {
+                        let at = compact_at(t, size);
+                        let mut n = if size > 0 { format!("Compacts at ≈ {}k of {}", (at * size as f64 / 1000.).round(), tokens_short(size)) } else { format!("Compacts at {}%", (at * 100.).round()) };
+                        if at > t {
+                            n.push_str(" (75% is Hermes's floor under 512k)");
+                        }
+                        n.push_str(" · Hermes config: all its sessions");
+                        (n, FG_DIM)
+                    }
+                }
+            };
+            if !note.is_empty() {
+                col = col.child(div().pl(px(SETTING_LABEL_W + 8.)).text_size(px(11.)).text_color(c(color)).whitespace_normal().child(note));
+            }
+        }
+        Some(col.into_any_element())
     }
 
     /// Another session of the service, as claude-sessions draws an open tab that isn't selected: a click shows it.
@@ -948,13 +1233,33 @@ impl ChatView {
                 }))
         };
         let traj_label = if requests > 0 { format!("Trajectory · {requests}") } else { "Trajectory".to_string() };
+        let hidden = self.tree_hidden(cx);
+        // the tree's toggle (Ctrl+Shift+B); with the tree hidden it moves past the window's buttons on macOS
+        let toggle = self.hub.is_some().then(|| {
+            div()
+                .id("toggle-tree")
+                .mr(px(6.))
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .text_size(px(15.))
+                .text_color(c(FG_MUTED))
+                .cursor_pointer()
+                .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
+                .child(if hidden { "»" } else { "«" })
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_tree(cx)))
+        });
         h_flex()
             .flex_none()
-            .px(px(12.))
+            .pl(px(if hidden && MAC { 78. } else { 8. }))
+            .pr(px(12.))
             .gap(px(4.))
             .font_family(fonts(cx).ui)
             .border_b_1()
             .border_color(c(BORDER))
+            .children(toggle)
             .child(tab("pane-chat", "Chat".into(), Pane::Chat, cx))
             .child(tab("pane-trajectory", traj_label, Pane::Trajectory, cx))
             .child(div().id("pane-drag").flex_1().h(px(34.)).on_mouse_down(MouseButton::Left, drag_window))
@@ -1122,18 +1427,23 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fonts = fonts(cx);
-        let tree = self.tree(cx);
+        let tree = (!self.tree_hidden(cx)).then(|| self.tree(cx));
         let main = self.main_pane(cx);
-        let body = match self.inspector(cx) {
-            Some(inspector) => h_resizable("columns-3")
+        let body = match (tree, self.inspector(cx)) {
+            (Some(tree), Some(inspector)) => h_resizable("columns-3")
                 .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
                 .child(resizable_panel().child(main))
                 .child(resizable_panel().size(px(540.)).size_range(px(320.)..px(1100.)).child(inspector))
                 .into_any_element(),
-            None => h_resizable("columns-2")
+            (Some(tree), None) => h_resizable("columns-2")
                 .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
                 .child(resizable_panel().child(main))
                 .into_any_element(),
+            (None, Some(inspector)) => h_resizable("columns-main")
+                .child(resizable_panel().child(main))
+                .child(resizable_panel().size(px(540.)).size_range(px(320.)..px(1100.)).child(inspector))
+                .into_any_element(),
+            (None, None) => main,
         };
         v_flex()
             .size_full()
@@ -1143,8 +1453,11 @@ impl Render for ChatView {
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.5))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
-                if e.keystroke.key == "escape" && this.state == State::Running {
+                let k = &e.keystroke;
+                if k.key == "escape" && this.state == State::Running {
                     this.stop(cx);
+                } else if k.key == "b" && k.modifiers.control && k.modifiers.shift {
+                    this.toggle_tree(cx);
                 }
             }))
             .child(div().flex_1().min_h_0().child(body))
@@ -1325,6 +1638,43 @@ fn pill_el(text: &str, color: u32) -> Div {
 }
 
 /// A small button as claude-sessions' details have them (`tint` fills it faintly in its color).
+/// The label column of the session card's pickers.
+const SETTING_LABEL_W: f32 = 50.;
+
+/// A picker's row: its name, then its chips (wrapping).
+fn setting_row(label: &str, chips: Vec<AnyElement>) -> Div {
+    h_flex()
+        .items_start()
+        .gap(px(8.))
+        .child(div().w(px(SETTING_LABEL_W)).flex_none().pt(px(4.)).text_size(px(11.5)).text_color(c(FG_DIM)).child(label.to_string()))
+        .child(h_flex().flex_1().min_w_0().flex_wrap().gap(px(4.)).children(chips))
+}
+
+/// One choice of a picker: the current one on an accent tint; one that can't be picked now dimmed.
+fn chip(id: impl Into<SharedString>, label: String, on: bool, enabled: bool) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    div()
+        .id(id)
+        .h(px(22.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .rounded(px(4.))
+        .border_1()
+        .border_color(if on { ca(ACCENT, 0.7) } else { c(BORDER_INPUT) })
+        .bg(if on { ca(ACCENT, 0.2) } else { c(BG_INPUT) })
+        .text_size(px(11.5))
+        .text_color(c(if on { FG_STRONG } else if enabled { FG } else { FG_DIM }))
+        .when(enabled && !on, |d| d.cursor_pointer().hover(|s| s.bg(c(SEL_OFF))))
+        .child(label)
+}
+
+/// Where Hermes compacts a window of `size` tokens at `threshold`: under 512k never below 75%
+/// (`_effective_threshold_percent` in Hermes's context_compressor.py).
+fn compact_at(threshold: f64, size: u64) -> f64 {
+    if size > 0 && size < 512_000 { threshold.max(0.75) } else { threshold }
+}
+
 fn button(id: &'static str, label: &str, color: u32, tint: bool) -> Stateful<Div> {
     div()
         .id(id)

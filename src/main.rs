@@ -232,7 +232,7 @@ fn probe(a: Args, prompt: String) {
             }
             acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
             // logged by the service only
-            acp::Event::Prompt(_) | acp::Event::Answered { .. } => {}
+            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) => {}
         }
     }
 }

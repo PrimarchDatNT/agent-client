@@ -377,7 +377,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             let (ev_tx, ev_rx) = async_channel::unbounded();
             let (cmd_tx, cmd_rx) = async_channel::unbounded();
             acp::spawn(agent.clone(), PathBuf::from(&cwd), true, ev_tx, cmd_rx);
-            let info = SessionInfo { sid: sid.clone(), agent, cwd, created, last: created, ..Default::default() };
+            let info = SessionInfo { sid: sid.clone(), agent: agent.clone(), cwd, created, last: created, ..Default::default() };
             g.sessions.insert(sid.clone(), Session { info, log: vec![], commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
@@ -386,10 +386,14 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 .name(format!("session {sid}"))
                 .spawn(move || {
                     while let Ok(ev) = ev_rx.recv_blocking() {
-                        let closed = matches!(ev, Event::Closed(_));
+                        let (closed, ready) = (matches!(ev, Event::Closed(_)), matches!(ev, Event::Ready { .. }));
                         service.lock().record(&sid, ev);
                         if closed {
                             break;
+                        }
+                        // a Hermes session shows the settings it runs with (auto compaction) from the start
+                        if ready && hermes_cli(&agent).is_some() {
+                            settings(service.clone(), sid.clone(), agent.clone(), vec![]);
                         }
                     }
                 })
@@ -433,6 +437,20 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 let _ = tx.try_send(acp::Command::Permission(id, option.map(PermissionOptionId::new)));
             }
         }
+        ToService::SetConfig { sid, id, value } => {
+            if let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) {
+                let _ = tx.try_send(acp::Command::SetConfig(id, value));
+            }
+        }
+        ToService::AgentSettings { sid, set } => {
+            if let Some(agent) = g.sessions.get(&sid).map(|s| s.info.agent.clone()) {
+                if !set.is_empty() {
+                    let pairs: Vec<String> = set.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                    log(&format!("session {sid}: agent settings {}", pairs.join(" ")));
+                }
+                settings(service.clone(), sid, agent, set);
+            }
+        }
         ToService::Close { sid } => {
             // dropping the commands ends the connection, and the ACP crate kills the agent
             if g.sessions.remove(&sid).is_some() {
@@ -441,6 +459,90 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             }
         }
     }
+}
+
+/// Sets the agent's settings on its machine, then reads them back, on a thread of its own; logged in the session
+/// as `Event::Settings`.
+fn settings(service: Service, sid: String, agent: Vec<String>, set: Vec<(String, String)>) {
+    std::thread::spawn(move || {
+        let (values, error) = agent_settings(&agent, &set);
+        service.lock().record(&sid, Event::Settings { values, error });
+    });
+}
+
+/// `hermes config set` for each pair, then the compression section as `hermes config get` prints it, flattened
+/// ("compression.threshold", "0.5"); and the first error, if any.
+fn agent_settings(agent: &[String], set: &[(String, String)]) -> (Vec<(String, String)>, String) {
+    let Some(cli) = hermes_cli(agent) else { return (vec![], "the agent isn't Hermes: no settings to reach".into()) };
+    let mut error = String::new();
+    for (k, v) in set {
+        let r = if word(k) && word(v) { run_cli(&cli, &["config", "set", k, v]).map(drop) } else { Err(format!("not a setting: {k} = {v}")) };
+        if let Err(e) = r {
+            error = e;
+            break;
+        }
+    }
+    match run_cli(&cli, &["config", "get", "compression"]) {
+        Ok(out) => (section("compression", &out), error),
+        Err(e) => (vec![], if error.is_empty() { e } else { error }),
+    }
+}
+
+/// The `hermes` command beside the session's agent command, which runs where the agent does: `hermes-acp` →
+/// `hermes`, `ssh -T hp hermes-acp` → `ssh -T hp hermes`, `hermes -p work acp` → `hermes -p work`.
+fn hermes_cli(agent: &[String]) -> Option<Vec<String>> {
+    let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
+    if let Some(i) = agent.iter().rposition(|a| base(a) == "hermes-acp") {
+        let mut cli = agent[..i].to_vec();
+        cli.push(format!("{}hermes", &agent[i][..agent[i].len() - "hermes-acp".len()]));
+        return Some(cli);
+    }
+    let i = agent.iter().rposition(|a| a == "acp")?;
+    agent[..i].iter().any(|a| base(a) == "hermes").then(|| agent[..i].to_vec())
+}
+
+/// A key or value that passes through a remote shell (ssh) as it is: letters, digits and `._-`.
+fn word(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+/// Runs `cli args` to the end (30 s at most): its output, or its last line of errors.
+fn run_cli(cli: &[String], args: &[&str]) -> Result<String, String> {
+    let child = Command::new(&cli[0])
+        .args(&cli[1..])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{}: {e}", cli[0]))?;
+    let pid = child.id();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(child.wait_with_output()));
+    let what = format!("`{} {}`", cli.join(" "), args.join(" "));
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
+        Ok(Ok(out)) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            Err(format!("{what}: {}", if last.is_empty() { out.status.to_string() } else { last }))
+        }
+        Ok(Err(e)) => Err(format!("{what}: {e}")),
+        Err(_) => {
+            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            Err(format!("{what} took over 30 s"))
+        }
+    }
+}
+
+/// The `key: value` lines of a config section as `hermes config get SECTION` prints it, keyed `SECTION.key`.
+fn section(name: &str, out: &str) -> Vec<(String, String)> {
+    out.lines()
+        .filter(|l| !l.starts_with(' '))
+        .filter_map(|l| l.split_once(": "))
+        .filter(|(k, _)| word(k))
+        .map(|(k, v)| (format!("{name}.{k}"), v.trim().to_string()))
+        .collect()
 }
 
 /// A bare command name looked up in PATH, then in ~/.local/bin (a service started over ssh or from the Dock
@@ -470,6 +572,21 @@ mod tests {
     fn session(inner: &mut Inner, sid: &str) {
         let info = SessionInfo { sid: sid.into(), ..Default::default() };
         inner.sessions.insert(sid.into(), Session { info, log: vec![], commands: None, watchers: HashSet::new(), pending: HashSet::new() });
+    }
+
+    #[test]
+    fn hermes_settings_go_through_the_hermes_beside_the_agent() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(hermes_cli(&v(&["/Users/me/.local/bin/hermes-acp"])), Some(v(&["/Users/me/.local/bin/hermes"])));
+        assert_eq!(hermes_cli(&v(&["ssh", "-T", "hp", "hermes-acp"])), Some(v(&["ssh", "-T", "hp", "hermes"])));
+        assert_eq!(hermes_cli(&v(&["hermes", "-p", "work", "acp"])), Some(v(&["hermes", "-p", "work"])));
+        assert_eq!(hermes_cli(&v(&["claude-code-acp"])), None);
+        assert!(word("compression.threshold") && word("0.75") && !word("1; rm -rf ~") && !word(""));
+        let out = "enabled: true\nthreshold: 0.5\nmodel_thresholds: {}\nnested:\n  inner: 1\n";
+        assert_eq!(
+            section("compression", out),
+            [("compression.enabled", "true"), ("compression.threshold", "0.5"), ("compression.model_thresholds", "{}")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
     }
 
     #[test]
