@@ -21,6 +21,12 @@ serde = { version = "1.0.229", features = ["derive"] }
 unicode-normalization = "0.1"
 libc = "0.2"
 
+# the Dock icon of a bare binary (no bundle to take one from); the same crates and versions gpui uses
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData"] }
+
 [features]
 # --shot: render the window headless into a PNG (no window opens); test-only GPUI APIs
 shot = ["gpui/test-support", "gpui_platform/test-support", "dep:image"]

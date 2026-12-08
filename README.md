@@ -66,6 +66,17 @@ cargo test
 macOS and Linux (Wayland or X11). On Linux GPUI draws with Vulkan, or with OpenGL where there is no Vulkan; the
 headless render ran on an Intel HD 3000 through OpenGL.
 
+### The icon
+
+<img src="assets/app-icon-128.png" width="64" alt="">
+
+On macOS the binary sets its own Dock icon (`assets/app-icon-512.png`, built in). On Linux the window's app id is
+`agent-client`: `scripts/install-linux.sh` puts the icon in your hicolor theme and writes a desktop entry for
+`~/.local/bin/agent-client` (`BIN=...` for another path), so launchers list it and its window gets the icon.
+
+The speech bubble is a render of the local Z-Image Turbo model and the tile is drawn around it; how, and the
+prompt, are in `scripts/app-icon.py`, which makes the three PNGs in `assets/` from the render.
+
 ## Run
 
 ```sh
@@ -160,6 +171,8 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/style.rs` | palette and fonts |
 | `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |
 | `src/shot.rs` | the headless render |
+| `scripts/app-icon.py`, `assets/` | the app icon: how it is made, the PNGs |
+| `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 
 ## License
 

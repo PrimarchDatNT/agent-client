@@ -102,6 +102,22 @@ fn main() {
     gui(a);
 }
 
+/// The app's icon (`assets/app-icon-512.png`, made by `scripts/app-icon.py`) in the Dock and the app switcher: a
+/// bare binary has no bundle to take one from.
+#[cfg(target_os = "macos")]
+fn dock_icon() {
+    use objc2::{AnyThread as _, MainThreadMarker};
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::NSData;
+    const ICON: &[u8] = include_bytes!("../assets/app-icon-512.png");
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let data = NSData::with_bytes(ICON);
+    if let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) {
+        // SAFETY: on the main thread, with an image that lives as long as the app keeps it
+        unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&image)) };
+    }
+}
+
 fn gui(a: Args) {
     use gpui::prelude::*;
     use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
@@ -114,6 +130,8 @@ fn gui(a: Args) {
     };
     let (launch, cwd, host) = (a.agent.clone(), a.cwd.display().to_string(), api::host(&a.agent));
     gpui_platform::application().run(move |cx| {
+        #[cfg(target_os = "macos")]
+        dock_icon();
         gpui_component::init(cx);
         style::init(cx);
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
@@ -126,6 +144,8 @@ fn gui(a: Args) {
                 traffic_light_position: Some(point(px(13.), px(13.))),
             }),
             window_min_size: Some(size(px(760.), px(480.))),
+            // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
+            app_id: Some("agent-client".into()),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
