@@ -13,14 +13,14 @@ use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolCallStatus, To
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, deferred, div, img, list, px,
+    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, Anchor, anchored, deferred, div, img, list, px,
 };
 use std::sync::Arc;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
 
-use crate::acp::{Dir, Event};
+use crate::acp::{Dir, Event, PastSession};
 use crate::hub::{Conn, Hub};
 use crate::proto::{SessionInfo, Status, ToService, now_ms};
 use crate::api::{ApiTrace, CallState, Item, Style};
@@ -114,8 +114,11 @@ pub struct ChatView {
     folded: [bool; 2],
     /// the session card's details folded (a click on its row)
     details_folded: bool,
-    /// the composer's open menu: an option's id, or "compact"
+    /// the open menu: an option's id, "compact", or "past" (the agent's sessions)
     menu: Option<String>,
+    /// the agent's sessions as it last listed them (`Event::Past`; None until then), and why it couldn't
+    past: Option<Vec<PastSession>>,
+    past_error: String,
     /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
     /// couldn't be read or set; a change on its way
     settings: Vec<(String, String)>,
@@ -222,6 +225,8 @@ impl ChatView {
             folded: [false, false],
             details_folded: false,
             menu: None,
+            past: None,
+            past_error: String::new(),
             settings: vec![],
             settings_error: String::new(),
             settings_saving: false,
@@ -411,6 +416,11 @@ impl ChatView {
                     self.settings = values;
                 }
                 self.settings_error = error;
+            }
+            Event::Past { list, error } => {
+                self.past = Some(list);
+                self.past_error = error;
+                cx.notify();
             }
             Event::Failed(why) => {
                 let c = self.thread.push(Entry::Notice(why));
@@ -658,8 +668,28 @@ impl ChatView {
                             h.update(cx, |h, cx| h.new_session(cx));
                         }
                     }));
+                let past_open = self.menu.as_deref() == Some("past");
+                let history = div()
+                    .id("past-sessions")
+                    .mr(px(4.))
+                    .h(px(22.))
+                    .px(px(7.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .text_size(px(11.5))
+                    .text_color(c(if past_open { FG_STRONG } else { FG_MUTED }))
+                    .when(past_open, |d| d.bg(c(SEL_OFF)))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
+                    .child("History")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_past(cx);
+                    }));
+                let history = popover_at(history, past_open.then(|| self.past_menu(cx)), Corner::TopRight);
                 let folded = hub.read(cx).sessions_folded;
-                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(history).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(h) = this.hub_entity() {
                         h.update(cx, |h, cx| {
                             h.sessions_folded = !h.sessions_folded;
@@ -751,11 +781,16 @@ impl ChatView {
             State::Ready => (None, ACCENT),
         };
         let first_prompt = self.thread.entries.iter().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None });
-        let title = self.thread.title.clone().or_else(|| first_prompt.as_deref().map(first_line)).unwrap_or_else(|| {
+        // the agent's name for it, or the one the service has (a session opened again: its name in the list)
+        let named = self.thread.title.clone().or_else(|| {
+            let hub = self.hub_entity()?;
+            hub.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.title.clone()).filter(|t| !t.is_empty())
+        });
+        let title = named.clone().or_else(|| first_prompt.as_deref().map(first_line)).unwrap_or_else(|| {
             if self.session.is_empty() { "Starting Hermes…".into() } else { "New session".into() }
         });
         // the icon's topic words: the session's title, or its first prompt until Hermes names it
-        let topic_of = self.thread.title.clone().or(first_prompt).unwrap_or_default();
+        let topic_of = named.or(first_prompt).unwrap_or_default();
         let folder = self.folder.clone().or_else(|| {
             let hub = self.hub_entity()?;
             hub.read(cx).folders.get(&self.cwd).cloned().flatten().map(|f| (*f).clone())
@@ -880,6 +915,92 @@ impl ChatView {
             .into_any_element()
     }
 
+    /// Opens the menu of the agent's sessions, asking the service for them again (through this session's
+    /// connection: ACP `session/list`), or closes it.
+    fn toggle_past(&mut self, cx: &mut Context<Self>) {
+        self.toggle_menu("past", cx);
+        if self.menu.as_deref() == Some("past") && !self.service_older_than(3, cx) && self.state != State::Closed {
+            self.past_error.clear();
+            self.tell(ToService::Past { sid: self.sid.clone() }, cx);
+        }
+    }
+
+    /// The agent's sessions, newest first: a click opens one again with its history (ACP `session/load`), or
+    /// selects it when it is open here already.
+    fn past_menu(&self, cx: &mut Context<Self>) -> Div {
+        let mut panel = menu_panel("Hermes sessions · open one again with its history", fonts(cx).ui).w(px(400.));
+        if self.service_older_than(3, cx) {
+            return panel.child(menu_note("Needs a newer agent service: the running one is an older build. It is replaced a minute after its last session and window close.".into(), WAIT));
+        }
+        if self.state == State::Closed {
+            return panel.child(menu_note("This session is closed: open a new one (+) to list them.".into(), FG_DIM));
+        }
+        let Some(hub) = self.hub_entity() else { return panel };
+        let (open, home): (Vec<String>, String) = {
+            let h = hub.read(cx);
+            let open = h.sessions.iter().filter(|i| i.status != Status::Closed && !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
+            let home = h.folders.values().flatten().map(|f| f.home.clone()).find(|h| !h.is_empty()).unwrap_or_default();
+            (open, home)
+        };
+        if !self.past_error.is_empty() {
+            panel = panel.child(menu_note(self.past_error.clone(), DANGER));
+        }
+        match &self.past {
+            None => panel.child(menu_note("asking Hermes…".into(), FG_DIM)),
+            Some(list) if list.is_empty() => panel.child(menu_note("No sessions yet.".into(), FG_DIM)),
+            Some(list) => {
+                let now = now_ms();
+                let rows: Vec<AnyElement> = list
+                    .iter()
+                    .map(|p| {
+                        let here = open.contains(&p.id);
+                        let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
+                        let mut sub = short_path(&p.cwd, &home);
+                        if let Some(when) = ago(&p.updated, now) {
+                            sub = format!("{sub} · {when}");
+                        }
+                        let past = p.clone();
+                        h_flex()
+                            .id(SharedString::from(format!("past-{}", p.id)))
+                            .h(px(44.))
+                            .px(px(10.))
+                            .gap(px(8.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(SEL_OFF)))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(px(2.))
+                                    .child(div().truncate().text_size(px(13.)).text_color(c(FG)).child(title))
+                                    .child(div().truncate().text_size(px(11.)).text_color(c(FG_DIM)).child(sub)),
+                            )
+                            .when(here, |d| d.child(div().flex_none().text_size(px(11.)).text_color(c(ACCENT)).child("open")))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.menu = None;
+                                if let Some(h) = this.hub_entity() {
+                                    h.update(cx, |h, cx| h.open_past(&past, cx));
+                                }
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .collect();
+                panel.child(div().id("past-list").max_h(px(460.)).overflow_y_scroll().child(v_flex().children(rows)))
+            }
+        }
+    }
+
+    /// The service runs a build from before protocol `version`.
+    fn service_older_than(&self, version: u32, cx: &App) -> bool {
+        self.hub_entity().is_some_and(|h| {
+            let v = h.read(cx).service_version;
+            v > 0 && v < version
+        })
+    }
+
     /// Opens one of the composer's menus (an option's id, or "compact"), or closes it if it is the open one.
     fn toggle_menu(&mut self, id: &str, cx: &mut Context<Self>) {
         self.menu = if self.menu.as_deref() == Some(id) { None } else { Some(id.to_string()) };
@@ -976,7 +1097,7 @@ impl ChatView {
                 .child(list)
                 .when(!idle, |d| d.child(menu_note("Picked between turns: this one is still running.".into(), FG_DIM)))
         });
-        popover(trigger, menu, false)
+        popover_at(trigger, menu, Corner::BottomLeft)
     }
 
     /// The context used of the window (a bar with where Hermes compacts by itself marked), opening the menu of
@@ -1089,7 +1210,7 @@ impl ChatView {
                 }))
             }))
         });
-        Some(popover(trigger, menu, true))
+        Some(popover_at(trigger, menu, Corner::BottomRight))
     }
 
     /// Another session of the service, as claude-sessions draws an open tab that isn't selected: a click shows it.
@@ -1699,18 +1820,82 @@ fn caret(open: bool) -> Div {
     div().flex_none().text_size(px(9.)).child(if open { "▴" } else { "▾" })
 }
 
-/// A picker and, while open, its menu: above it, drawn over everything (and over the backdrop that closes it),
-/// from its left edge or (`right`) its right one.
-fn popover(trigger: impl IntoElement, menu: Option<Div>, right: bool) -> AnyElement {
+/// Where a menu opens from its button: above it (Bottom…, the composer's) or below it (Top…), from its left
+/// edge or its right one.
+#[derive(Clone, Copy)]
+enum Corner {
+    BottomLeft,
+    BottomRight,
+    TopRight,
+}
+
+/// A button and, while open, its menu, drawn over everything (and over the backdrop that closes it), moved
+/// back inside the window where it would cross its edge.
+fn popover_at(trigger: impl IntoElement, menu: Option<Div>, corner: Corner) -> AnyElement {
     div()
         .relative()
         .min_w_0()
         .child(trigger)
         .when_some(menu, |d, m| {
-            let m = m.absolute().bottom(px(30.));
-            d.child(deferred(if right { m.right_0() } else { m.left_0() }).with_priority(2))
+            // a point at the button's corner (a box of no size), the menu's own corner on it
+            let at = div().absolute().w(px(0.)).h(px(0.));
+            let (at, anchor) = match corner {
+                Corner::BottomLeft => (at.top(px(-6.)).left_0(), Anchor::BottomLeft),
+                Corner::BottomRight => (at.top(px(-6.)).right_0(), Anchor::BottomRight),
+                Corner::TopRight => (at.bottom(px(-6.)).right_0(), Anchor::TopRight),
+            };
+            d.child(deferred(at.child(anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(m))).with_priority(2))
         })
         .into_any_element()
+}
+
+/// A folder as the tree shows it: under `home` as ~/….
+fn short_path(path: &str, home: &str) -> String {
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
+
+/// How long ago an ISO 8601 time was ("2026-12-08T10:20:30.5+00:00", "…Z"): "5 min ago", "3 h ago",
+/// "yesterday", "4 days ago", or its date past a month.
+fn ago(iso: &str, now_ms: u64) -> Option<String> {
+    let ms = iso_ms(iso)?;
+    let mins = now_ms.saturating_sub(ms) / 60_000;
+    Some(match mins {
+        0 => "just now".to_string(),
+        1..=59 => format!("{mins} min ago"),
+        60..=1439 => format!("{} h ago", mins / 60),
+        1440..=2879 => "yesterday".to_string(),
+        2880..=43199 => format!("{} days ago", mins / 1440),
+        _ => iso.get(..10)?.to_string(),
+    })
+}
+
+/// An ISO 8601 date-time with an offset (or Z, or none: UTC) in ms since the epoch.
+fn iso_ms(iso: &str) -> Option<u64> {
+    let num = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
+    let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19).unwrap_or(0));
+    // days from the civil date (Howard Hinnant's days_from_civil)
+    let y2 = if mo <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let doy = (153 * (if mo > 2 { mo - 3 } else { mo + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let rest = iso.get(19..).unwrap_or("");
+    let rest = rest.trim_start_matches(|ch: char| ch == '.' || ch.is_ascii_digit());
+    let offset = match rest.as_bytes().first() {
+        Some(b'+') | Some(b'-') => {
+            let sign = if rest.starts_with('-') { -1 } else { 1 };
+            let oh = rest.get(1..3)?.parse::<i64>().ok()?;
+            let om = rest.get(4..6).and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+            sign * (oh * 3600 + om * 60)
+        }
+        _ => 0,
+    };
+    let secs = days * 86400 + h * 3600 + mi * 60 + se - offset;
+    u64::try_from(secs).ok().map(|s| s * 1000)
 }
 
 /// A menu's box, its title on top.
@@ -2286,5 +2471,22 @@ mod tests {
     fn hermes_tool_results_read_as_plain_lines() {
         assert_eq!(tidy("terminal result\n- **output:** a.txt\nb.txt\n- **exit_code:** 0"), "a.txt\nb.txt\nexit_code: 0");
         assert_eq!(tidy("Read b.txt (limit 1) — 1 total lines\n\n```\n1|beta\n```"), "Read b.txt (limit 1) — 1 total lines\n\n1|beta");
+    }
+
+    #[test]
+    fn the_agents_session_times_read_as_how_long_ago() {
+        assert_eq!(iso_ms("2026-12-08T10:20:30+00:00"), Some(1796725230000));
+        assert_eq!(iso_ms("2026-12-08T10:20:30.123456Z"), Some(1796725230000));
+        assert_eq!(iso_ms("2026-12-08T17:20:30+07:00"), Some(1796725230000));
+        assert_eq!(iso_ms("2026-12-08T03:20:30"), Some(1796700030000));
+        assert_eq!(iso_ms("2024-02-29T00:00:00Z"), Some(1709164800000));
+        assert_eq!(iso_ms("yesterday"), None);
+        let t = 1796725230000;
+        assert_eq!(ago("2026-12-08T10:20:30Z", t + 30_000).as_deref(), Some("just now"));
+        assert_eq!(ago("2026-12-08T10:20:30Z", t + 3 * 3_600_000).as_deref(), Some("3 h ago"));
+        assert_eq!(ago("2026-12-08T10:20:30Z", t + 30 * 3_600_000).as_deref(), Some("yesterday"));
+        assert_eq!(ago("2026-12-08T10:20:30Z", t + 40 * 86_400_000).as_deref(), Some("2026-12-08"));
+        assert_eq!(short_path("/Users/me/work", "/Users/me"), "~/work");
+        assert_eq!(short_path("/Users/meow", "/Users/me"), "/Users/meow");
     }
 }

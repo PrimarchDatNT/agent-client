@@ -17,7 +17,7 @@ use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 
 use crate::icons::Folder;
-use crate::proto::{FromService, SessionInfo, ToService, VERSION};
+use crate::proto::{FromService, SessionInfo, Status, ToService, VERSION};
 use crate::style::*;
 use crate::ui::ChatView;
 
@@ -190,7 +190,19 @@ impl Hub {
     pub fn new_session(&mut self, cx: &mut Context<Self>) {
         let cwd = self.selected.as_ref().and_then(|s| self.sessions.iter().find(|i| &i.sid == s)).map_or(self.cwd.clone(), |i| i.cwd.clone());
         self.asked_new = true;
-        self.send(ToService::New { agent: self.agent.clone(), cwd });
+        self.send(ToService::New { agent: self.agent.clone(), cwd, load: String::new(), title: String::new() });
+        cx.notify();
+    }
+
+    /// One of the agent's sessions opened again, its history replayed into a new session of the service; the
+    /// one open already is selected instead.
+    pub fn open_past(&mut self, past: &crate::acp::PastSession, cx: &mut Context<Self>) {
+        if let Some(sid) = self.sessions.iter().find(|i| i.acp == past.id && i.status != Status::Closed).map(|i| i.sid.clone()) {
+            self.select(&sid, cx);
+            return;
+        }
+        self.asked_new = true;
+        self.send(ToService::New { agent: self.agent.clone(), cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone() });
         cx.notify();
     }
 
@@ -222,7 +234,7 @@ impl Hub {
                 }
                 if list.is_empty() && !self.listed && !self.asked_new {
                     self.asked_new = true;
-                    self.send(ToService::New { agent: self.agent.clone(), cwd: self.cwd.clone() });
+                    self.send(ToService::New { agent: self.agent.clone(), cwd: self.cwd.clone(), load: String::new(), title: String::new() });
                 }
                 self.listed = true;
                 for s in &list {

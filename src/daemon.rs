@@ -191,8 +191,9 @@ impl Inner {
         let i = &mut s.info;
         i.last = at;
         match &ev {
-            Event::Ready { agent, .. } => {
+            Event::Ready { agent, session } => {
                 i.name = agent.clone();
+                i.acp = session.clone();
                 i.status = Status::Ready;
             }
             Event::Prompt(text) => {
@@ -368,16 +369,17 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 let _ = tx.send(l);
             }
         }
-        ToService::New { agent, cwd } => {
+        ToService::New { agent, cwd, load, title } => {
             g.next_session += 1;
             let created = now_ms();
             let sid = format!("{created:x}-{}", g.next_session);
             let agent = resolve(if agent.is_empty() { vec!["hermes-acp".into()] } else { agent });
-            log(&format!("session {sid}: {} in {cwd}", agent.join(" ")));
+            let again = if load.is_empty() { String::new() } else { format!(", loading {load}") };
+            log(&format!("session {sid}: {} in {cwd}{again}", agent.join(" ")));
             let (ev_tx, ev_rx) = async_channel::unbounded();
             let (cmd_tx, cmd_rx) = async_channel::unbounded();
-            acp::spawn(agent.clone(), PathBuf::from(&cwd), true, ev_tx, cmd_rx);
-            let info = SessionInfo { sid: sid.clone(), agent: agent.clone(), cwd, created, last: created, ..Default::default() };
+            acp::spawn(agent.clone(), PathBuf::from(&cwd), (!load.is_empty()).then_some(load), true, ev_tx, cmd_rx);
+            let info = SessionInfo { sid: sid.clone(), agent: agent.clone(), cwd, created, last: created, title, ..Default::default() };
             g.sessions.insert(sid.clone(), Session { info, log: vec![], commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
@@ -435,6 +437,11 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             g.record(&sid, Event::Answered { id, label });
             if let Some(tx) = tx {
                 let _ = tx.try_send(acp::Command::Permission(id, option.map(PermissionOptionId::new)));
+            }
+        }
+        ToService::Past { sid } => {
+            if let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) {
+                let _ = tx.try_send(acp::Command::ListPast);
             }
         }
         ToService::SetConfig { sid, id, value } => {

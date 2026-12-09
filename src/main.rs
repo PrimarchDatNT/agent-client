@@ -163,7 +163,7 @@ fn gui(a: Args) {
 fn probe(a: Args, prompt: String) {
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    acp::spawn(a.agent.clone(), a.cwd.clone(), a.api_trace, ev_tx, cmd_rx);
+    acp::spawn(a.agent.clone(), a.cwd.clone(), None, a.api_trace, ev_tx, cmd_rx);
     let mut trace = a.trace.as_ref().map(|p| std::fs::File::create(p).expect("trace file"));
     let mut thread = thread::Thread::default();
     let mut api = api::ApiTrace::default();
@@ -232,7 +232,7 @@ fn probe(a: Args, prompt: String) {
             }
             acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
             // logged by the service only
-            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) => {}
+            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) | acp::Event::Past { .. } => {}
         }
     }
 }

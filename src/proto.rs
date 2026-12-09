@@ -13,14 +13,26 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
 pub enum ToService {
     Hello { version: u32 },
-    /// open a session: the agent command (as the service's machine runs it) in `cwd`; answered with `Opened`
-    New { agent: Vec<String>, cwd: String },
+    /// open a session: the agent command (as the service's machine runs it) in `cwd`; answered with `Opened`.
+    /// `load`: the agent's session of that id opened again with its history (ACP `session/load`), `title` its
+    /// name until the agent gives it (v3)
+    New {
+        agent: Vec<String>,
+        cwd: String,
+        #[serde(default)]
+        load: String,
+        #[serde(default)]
+        title: String,
+    },
+    /// the agent's sessions (ACP `session/list`) through this session's connection, logged in it as
+    /// `Event::Past` (v3)
+    Past { sid: String },
     /// this session's events from `from` (its seq; 1 = all) on, then every new one
     Attach { sid: String, #[serde(default)] from: u64 },
     Detach { sid: String },
@@ -92,6 +104,9 @@ pub struct SessionInfo {
     /// why it closed, when it did
     #[serde(default)]
     pub closed: String,
+    /// the agent's id of the session (ACP), once open (v3)
+    #[serde(default)]
+    pub acp: String,
 }
 
 pub fn now_ms() -> u64 {

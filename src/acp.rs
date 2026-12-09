@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ConfigOptionUpdate, ContentBlock, Implementation, InitializeRequest, NewSessionRequest,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
+    NewSessionRequest,
     PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
 };
@@ -58,6 +59,24 @@ pub enum Event {
     },
     /// something the client did that failed, for the chat (a config option the agent refused)
     Failed(String),
+    /// the agent's sessions, newest first, as `Command::ListPast` asked (ACP `session/list`), or why not
+    Past {
+        list: Vec<PastSession>,
+        #[serde(default)]
+        error: String,
+    },
+}
+
+/// One of the agent's sessions, open or not, that `session/load` can open again with its history.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct PastSession {
+    pub id: String,
+    pub cwd: String,
+    #[serde(default)]
+    pub title: String,
+    /// as the agent gives it (ISO 8601)
+    #[serde(default)]
+    pub updated: String,
 }
 
 #[derive(Debug)]
@@ -68,17 +87,21 @@ pub enum Command {
     Permission(u64, Option<PermissionOptionId>),
     /// a session config option's id and the value picked
     SetConfig(String, String),
+    /// the agent's sessions, answered with `Event::Past`
+    ListPast,
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Responder<RequestPermissionResponse, V1>>>>;
 
 /// Starts the connection on its own thread; it runs until `commands` closes or the agent exits. With
-/// `api_trace`, the session's model API trace is followed too once the session is open.
-pub fn spawn(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) {
+/// `api_trace`, the session's model API trace is followed too once the session is open. With `load`, the agent's
+/// session of that id is opened again (ACP `session/load`: the agent replays its history as updates) instead of a
+/// new one.
+pub fn spawn(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) {
     std::thread::Builder::new()
         .name("acp".into())
         .spawn(move || {
-            let end = match futures::executor::block_on(run(args, cwd, api_trace, events.clone(), commands)) {
+            let end = match futures::executor::block_on(run(args, cwd, load, api_trace, events.clone(), commands)) {
                 Ok(()) => "closed".to_string(),
                 Err(e) => e.to_string(),
             };
@@ -87,7 +110,7 @@ pub fn spawn(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
         .expect("acp thread");
 }
 
-async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) -> anyhow::Result<()> {
+async fn run(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) -> anyhow::Result<()> {
     let tx = events.clone();
     let follow = api_trace.then(|| args.clone());
     let agent = AcpAgent::from_args(args)?.with_debug(move |line: &str, dir: LineDirection| {
@@ -129,15 +152,23 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
                 )
                 .block_task()
                 .await?;
-            let opened = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
-            let session = opened.session_id;
+            let (session, options) = match load {
+                Some(id) => {
+                    let loaded = cx.send_request(LoadSessionRequest::new(id.clone(), cwd)).block_task().await?;
+                    (agent_client_protocol::v1::schema::SessionId::new(id), loaded.config_options)
+                }
+                None => {
+                    let opened = cx.send_request(NewSessionRequest::new(cwd)).block_task().await?;
+                    (opened.session_id, opened.config_options)
+                }
+            };
             let agent = init.agent_info.map(|a| a.name).unwrap_or_else(|| "agent".into());
             // dropped with this future, when the session closes or the agent exits
             let _trace = follow.as_ref().and_then(|args| crate::api::follow(args, &session.to_string(), events.clone()));
             let _ = events.send(Event::Ready { agent, session: session.to_string() }).await;
             // the session's config options come with it (Hermes sends its first update only after a prompt):
             // logged as that update, so the pickers show from the start
-            if let Some(options) = opened.config_options.filter(|o| !o.is_empty()) {
+            if let Some(options) = options.filter(|o| !o.is_empty()) {
                 let _ = events.send(Event::Update(SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)))).await;
             }
 
@@ -174,6 +205,13 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
                             Ok(())
                         })?;
                     }
+                    Command::ListPast => {
+                        let (cx2, ev) = (cx.clone(), events.clone());
+                        cx.spawn(async move {
+                            let _ = ev.send(list_past(&cx2).await).await;
+                            Ok(())
+                        })?;
+                    }
                     Command::Permission(id, choice) => {
                         if let Some(responder) = pending.lock().unwrap().remove(&id) {
                             let outcome = match choice {
@@ -189,4 +227,31 @@ async fn run(args: Vec<String>, cwd: PathBuf, api_trace: bool, events: Sender<Ev
         })
         .await?;
     Ok(())
+}
+
+/// The agent's sessions through `session/list`, page after page up to `PAST_MAX`.
+async fn list_past(cx: &ConnectionTo<Agent>) -> Event {
+    const PAST_MAX: usize = 300;
+    let mut list = vec![];
+    let mut cursor: Option<String> = None;
+    loop {
+        let mut request = ListSessionsRequest::new();
+        request.cursor = cursor.take();
+        match cx.send_request(request).block_task().await {
+            Ok(r) => {
+                list.extend(r.sessions.into_iter().map(|s| PastSession {
+                    id: s.session_id.to_string(),
+                    cwd: s.cwd.to_string_lossy().into_owned(),
+                    title: s.title.unwrap_or_default(),
+                    updated: s.updated_at.unwrap_or_default(),
+                }));
+                match r.next_cursor {
+                    Some(c) if list.len() < PAST_MAX => cursor = Some(c),
+                    _ => break,
+                }
+            }
+            Err(e) => return Event::Past { list, error: e.to_string() },
+        }
+    }
+    Event::Past { list, error: String::new() }
 }

@@ -12,7 +12,9 @@ tools that ran. The raw ACP traffic is there too.
 - **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
   then its model API calls turn by turn, then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
-  whole tree.
+  whole tree. **History** in the sessions header lists the agent's sessions, open or not (ACP `session/list`):
+  a click opens one again with its whole conversation (`session/load`, which Hermes answers by replaying it),
+  to go on with it.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
@@ -64,7 +66,7 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
     command), so it holds for every session there. "Compact now" in that menu sends `/compress`.
   - A service from an older build can't set these. It is replaced when it restarts.
 - The logs are in memory. A service that ends (killed, machine restarted) takes its sessions with it, and Hermes
-  keeps the conversations.
+  keeps the conversations: History opens them again.
 - Protocol: one JSON object per line (`src/proto.rs`). Messages and fields are only ever added, so a window and a
   service from different builds keep talking.
 
