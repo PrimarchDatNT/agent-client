@@ -10,11 +10,11 @@ tools that ran. The raw ACP traffic is there too.
 ![agent-client: the session and its API calls on the left, the chat, one call opened on the right](docs/screenshot.png)
 
 - **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
-  then its model API calls turn by turn, then its protocol traffic. A click on a section's
+  the agent's past sessions, then the selected one's model API calls turn by turn, then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
-  whole tree. **History** in the sessions header lists the agent's sessions, open or not (ACP `session/list`):
-  a click opens one again with its whole conversation (`session/load`, which Hermes answers by replaying it),
-  to go on with it.
+  whole tree. Under the sessions, **HISTORY** lists the agent's other sessions, newest first (ACP
+  `session/list`, asked again after turns and by Refresh): a click opens one again with its whole conversation
+  (`session/load`, which Hermes answers by replaying it), to go on with it.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact

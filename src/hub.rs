@@ -71,6 +71,15 @@ pub struct Hub {
     pub sessions_folded: bool,
     /// the tree hidden (Ctrl+Shift+B), the main pane across the window
     pub tree_hidden: bool,
+    /// the agent's sessions as it last listed them (ACP `session/list`, logged in a session as `Event::Past`;
+    /// None until then), why it couldn't, a list asked for and not come yet, and when it was asked for
+    pub past: Option<Vec<crate::acp::PastSession>>,
+    pub past_error: String,
+    pub past_pending: bool,
+    past_asked: Option<std::time::Instant>,
+    /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
+    pub history_folded: bool,
+    pub history_all: bool,
 }
 
 /// What tells builds apart: the file's inode and mtime (an install replaces the file).
@@ -137,6 +146,12 @@ impl Hub {
             service_version: 0,
             sessions_folded: false,
             tree_hidden: false,
+            past: None,
+            past_error: String::new(),
+            past_pending: false,
+            past_asked: None,
+            history_folded: false,
+            history_all: false,
         }
     }
 
@@ -172,6 +187,12 @@ impl Hub {
             service_version: crate::proto::VERSION,
             sessions_folded: false,
             tree_hidden: false,
+            past: None,
+            past_error: String::new(),
+            past_pending: false,
+            past_asked: None,
+            history_folded: false,
+            history_all: false,
         }
     }
 
@@ -204,6 +225,17 @@ impl Hub {
         self.asked_new = true;
         self.send(ToService::New { agent: self.agent.clone(), cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone() });
         cx.notify();
+    }
+
+    /// Asks for the agent's sessions through session `sid`: at most every 30 s unless `force`d.
+    pub fn want_past(&mut self, sid: &str, force: bool) {
+        const EVERY: Duration = Duration::from_secs(30);
+        if self.service_version < 3 || (!force && self.past_asked.is_some_and(|t| t.elapsed() < EVERY)) {
+            return;
+        }
+        self.past_asked = Some(std::time::Instant::now());
+        self.past_pending = true;
+        self.send(ToService::Past { sid: sid.to_string() });
     }
 
     pub fn close_session(&self, sid: &str) {
@@ -248,6 +280,20 @@ impl Hub {
                 }
             }
             Incoming::Msg(FromService::Event { sid, seq, at, ev }) => {
+                // the agent's sessions, for the tree's HISTORY: listed again once a session opens and after its
+                // turns (now and then), through that session's connection
+                match &ev {
+                    crate::acp::Event::Past { list, error } => {
+                        self.past = Some(list.clone());
+                        self.past_error = error.clone();
+                        self.past_pending = false;
+                        for p in list {
+                            self.list_folder(&p.cwd, cx);
+                        }
+                    }
+                    crate::acp::Event::Ready { .. } | crate::acp::Event::TurnEnded(_) => self.want_past(&sid, false),
+                    _ => {}
+                }
                 if let Some(v) = self.views.get(&sid) {
                     v.update(cx, |v, cx| v.on_logged(seq, at, ev, cx));
                 }

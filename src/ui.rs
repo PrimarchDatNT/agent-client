@@ -114,11 +114,8 @@ pub struct ChatView {
     folded: [bool; 2],
     /// the session card's details folded (a click on its row)
     details_folded: bool,
-    /// the open menu: an option's id, "compact", or "past" (the agent's sessions)
+    /// the composer's open menu: an option's id, or "compact"
     menu: Option<String>,
-    /// the agent's sessions as it last listed them (`Event::Past`; None until then), and why it couldn't
-    past: Option<Vec<PastSession>>,
-    past_error: String,
     /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
     /// couldn't be read or set; a change on its way
     settings: Vec<(String, String)>,
@@ -225,8 +222,6 @@ impl ChatView {
             folded: [false, false],
             details_folded: false,
             menu: None,
-            past: None,
-            past_error: String::new(),
             settings: vec![],
             settings_error: String::new(),
             settings_saving: false,
@@ -417,11 +412,8 @@ impl ChatView {
                 }
                 self.settings_error = error;
             }
-            Event::Past { list, error } => {
-                self.past = Some(list);
-                self.past_error = error;
-                cx.notify();
-            }
+            // the tree's HISTORY: the hub keeps the list
+            Event::Past { .. } => {}
             Event::Failed(why) => {
                 let c = self.thread.push(Entry::Notice(why));
                 self.changed(c);
@@ -668,28 +660,8 @@ impl ChatView {
                             h.update(cx, |h, cx| h.new_session(cx));
                         }
                     }));
-                let past_open = self.menu.as_deref() == Some("past");
-                let history = div()
-                    .id("past-sessions")
-                    .mr(px(4.))
-                    .h(px(22.))
-                    .px(px(7.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.))
-                    .text_size(px(11.5))
-                    .text_color(c(if past_open { FG_STRONG } else { FG_MUTED }))
-                    .when(past_open, |d| d.bg(c(SEL_OFF)))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
-                    .child("History")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.toggle_past(cx);
-                    }));
-                let history = popover_at(history, past_open.then(|| self.past_menu(cx)), Corner::TopRight);
                 let folded = hub.read(cx).sessions_folded;
-                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(history).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                     if let Some(h) = this.hub_entity() {
                         h.update(cx, |h, cx| {
                             h.sessions_folded = !h.sessions_folded;
@@ -704,6 +676,8 @@ impl ChatView {
                         col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(&info, place, folder, last, cx) });
                     }
                 }
+                col = col.child(divider());
+                col = self.history(col, &hub, cx);
             }
             None => col = col.child(section_header("tree-session", "SESSION".into(), None, None)).child(self.session_card(true, cx)),
         }
@@ -913,84 +887,6 @@ impl ChatView {
                     .when(!folded, |d| d.child(details)),
             )
             .into_any_element()
-    }
-
-    /// Opens the menu of the agent's sessions, asking the service for them again (through this session's
-    /// connection: ACP `session/list`), or closes it.
-    fn toggle_past(&mut self, cx: &mut Context<Self>) {
-        self.toggle_menu("past", cx);
-        if self.menu.as_deref() == Some("past") && !self.service_older_than(3, cx) && self.state != State::Closed {
-            self.past_error.clear();
-            self.tell(ToService::Past { sid: self.sid.clone() }, cx);
-        }
-    }
-
-    /// The agent's sessions, newest first: a click opens one again with its history (ACP `session/load`), or
-    /// selects it when it is open here already.
-    fn past_menu(&self, cx: &mut Context<Self>) -> Div {
-        let mut panel = menu_panel("Hermes sessions · open one again with its history", fonts(cx).ui).w(px(400.));
-        if self.service_older_than(3, cx) {
-            return panel.child(menu_note("Needs a newer agent service: the running one is an older build. It is replaced a minute after its last session and window close.".into(), WAIT));
-        }
-        if self.state == State::Closed {
-            return panel.child(menu_note("This session is closed: open a new one (+) to list them.".into(), FG_DIM));
-        }
-        let Some(hub) = self.hub_entity() else { return panel };
-        let (open, home): (Vec<String>, String) = {
-            let h = hub.read(cx);
-            let open = h.sessions.iter().filter(|i| i.status != Status::Closed && !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
-            let home = h.folders.values().flatten().map(|f| f.home.clone()).find(|h| !h.is_empty()).unwrap_or_default();
-            (open, home)
-        };
-        if !self.past_error.is_empty() {
-            panel = panel.child(menu_note(self.past_error.clone(), DANGER));
-        }
-        match &self.past {
-            None => panel.child(menu_note("asking Hermes…".into(), FG_DIM)),
-            Some(list) if list.is_empty() => panel.child(menu_note("No sessions yet.".into(), FG_DIM)),
-            Some(list) => {
-                let now = now_ms();
-                let rows: Vec<AnyElement> = list
-                    .iter()
-                    .map(|p| {
-                        let here = open.contains(&p.id);
-                        let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
-                        let mut sub = short_path(&p.cwd, &home);
-                        if let Some(when) = ago(&p.updated, now) {
-                            sub = format!("{sub} · {when}");
-                        }
-                        let past = p.clone();
-                        h_flex()
-                            .id(SharedString::from(format!("past-{}", p.id)))
-                            .h(px(44.))
-                            .px(px(10.))
-                            .gap(px(8.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(SEL_OFF)))
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap(px(2.))
-                                    .child(div().truncate().text_size(px(13.)).text_color(c(FG)).child(title))
-                                    .child(div().truncate().text_size(px(11.)).text_color(c(FG_DIM)).child(sub)),
-                            )
-                            .when(here, |d| d.child(div().flex_none().text_size(px(11.)).text_color(c(ACCENT)).child("open")))
-                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.menu = None;
-                                if let Some(h) = this.hub_entity() {
-                                    h.update(cx, |h, cx| h.open_past(&past, cx));
-                                }
-                                cx.notify();
-                            }))
-                            .into_any_element()
-                    })
-                    .collect();
-                panel.child(div().id("past-list").max_h(px(460.)).overflow_y_scroll().child(v_flex().children(rows)))
-            }
-        }
     }
 
     /// The service runs a build from before protocol `version`.
@@ -1214,6 +1110,124 @@ impl ChatView {
     }
 
     /// Another session of the service, as claude-sessions draws an open tab that isn't selected: a click shows it.
+    /// The tree's HISTORY: the agent's sessions not open here, newest first (the latest `HISTORY_FEW` until
+    /// "Show all"); a click opens one again with its conversation (ACP `session/load`).
+    fn history(&self, mut col: Div, hub: &Entity<Hub>, cx: &mut Context<Self>) -> Div {
+        const HISTORY_FEW: usize = 6;
+        let (past, error, pending, folded, all, rows) = {
+            let h = hub.read(cx);
+            let open: Vec<String> = h.sessions.iter().filter(|i| !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
+            let rows: Vec<(PastSession, String, Option<Arc<crate::icons::Folder>>)> = h
+                .past
+                .iter()
+                .flatten()
+                .filter(|p| !open.contains(&p.id))
+                .map(|p| (p.clone(), h.place(&p.cwd), h.folders.get(&p.cwd).cloned().flatten()))
+                .collect();
+            (h.past.is_some(), h.past_error.clone(), h.past_pending, h.history_folded, h.history_all, rows)
+        };
+        let n = rows.len();
+        let badge = pending.then(|| ("listing".to_string(), ACCENT));
+        let sid = self.sid.clone();
+        let refresh = div()
+            .id("history-refresh")
+            .mr(px(8.))
+            .h(px(22.))
+            .px(px(7.))
+            .flex()
+            .items_center()
+            .rounded(px(5.))
+            .text_size(px(11.5))
+            .text_color(c(FG_DIM))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
+            .child("Refresh")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if let Some(h) = this.hub_entity() {
+                    h.update(cx, |h, cx| {
+                        h.want_past(&sid, true);
+                        cx.notify();
+                    });
+                }
+            }));
+        let label = if past { format!("HISTORY · {n}") } else { "HISTORY".to_string() };
+        col = col.child(section_header("tree-history", label, badge, Some(folded)).child(refresh).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(h) = this.hub_entity() {
+                h.update(cx, |h, cx| {
+                    h.history_folded = !h.history_folded;
+                    cx.notify();
+                });
+            }
+            cx.notify();
+        })));
+        if folded {
+            return col;
+        }
+        let note = |text: String, color: u32| div().pl(px(ROW_X + 12.)).pr(px(18.)).pb(px(8.)).text_size(px(12.5)).text_color(c(color)).whitespace_normal().child(text);
+        if self.service_older_than(3, cx) {
+            return col.child(note("Needs a newer agent service: the running one is an older build. It is replaced a minute after its last session and window close.".into(), WAIT));
+        }
+        if !error.is_empty() {
+            col = col.child(note(error, DANGER));
+        }
+        if !past {
+            return col.child(note(if self.state == State::Closed { "Open a session (+) to list them.".into() } else { "Asking Hermes…".into() }, FG_DIM));
+        }
+        if n == 0 {
+            return col.child(note("None besides the open ones.".into(), FG_DIM));
+        }
+        let now = now_ms();
+        let shown = if all { n } else { n.min(HISTORY_FEW) };
+        let more = n > HISTORY_FEW;
+        for (i, (p, place, folder)) in rows.into_iter().take(shown).enumerate() {
+            let last = i + 1 == shown && !more;
+            let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
+            let sub = match ago(&p.updated, now) {
+                Some(when) => format!("{place} · {when}"),
+                None => place,
+            };
+            let icon = crate::icons::session(&p.cwd, &title, folder.as_deref(), cx);
+            col = col.child(
+                tree_row(SharedString::from(format!("past-{}", p.id)), CALL_H, false, last)
+                    .child(match icon {
+                        Some(i) => papirus(i, 30.),
+                        None => icon_box(">_", FG_DIM, 30.),
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().truncate().text_size(px(13.5)).text_color(c(FG)).child(title))
+                            .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(sub)),
+                    )
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if let Some(h) = this.hub_entity() {
+                            h.update(cx, |h, cx| h.open_past(&p, cx));
+                        }
+                    })),
+            );
+        }
+        if more {
+            let label = if all { "Show fewer".to_string() } else { format!("Show all {n}") };
+            col = col.child(
+                tree_row("history-more", 26., false, true)
+                    .child(div().text_size(px(12.)).text_color(c(FG_MUTED)).child(label))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        if let Some(h) = this.hub_entity() {
+                            h.update(cx, |h, cx| {
+                                h.history_all = !h.history_all;
+                                cx.notify();
+                            });
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        col
+    }
+
     fn session_row(&self, info: &SessionInfo, place: String, folder: Option<Arc<crate::icons::Folder>>, last: bool, cx: &mut Context<Self>) -> AnyElement {
         let topic = if info.title.is_empty() { info.first_prompt.clone() } else { info.title.clone() };
         let title = match (info.title.is_empty(), info.first_prompt.is_empty()) {
@@ -1820,13 +1834,11 @@ fn caret(open: bool) -> Div {
     div().flex_none().text_size(px(9.)).child(if open { "▴" } else { "▾" })
 }
 
-/// Where a menu opens from its button: above it (Bottom…, the composer's) or below it (Top…), from its left
-/// edge or its right one.
+/// Where a menu opens from its button: above it, from its left edge or its right one.
 #[derive(Clone, Copy)]
 enum Corner {
     BottomLeft,
     BottomRight,
-    TopRight,
 }
 
 /// A button and, while open, its menu, drawn over everything (and over the backdrop that closes it), moved
@@ -1842,19 +1854,10 @@ fn popover_at(trigger: impl IntoElement, menu: Option<Div>, corner: Corner) -> A
             let (at, anchor) = match corner {
                 Corner::BottomLeft => (at.top(px(-6.)).left_0(), Anchor::BottomLeft),
                 Corner::BottomRight => (at.top(px(-6.)).right_0(), Anchor::BottomRight),
-                Corner::TopRight => (at.bottom(px(-6.)).right_0(), Anchor::TopRight),
             };
             d.child(deferred(at.child(anchored().anchor(anchor).snap_to_window_with_margin(px(8.)).child(m))).with_priority(2))
         })
         .into_any_element()
-}
-
-/// A folder as the tree shows it: under `home` as ~/….
-fn short_path(path: &str, home: &str) -> String {
-    match path.strip_prefix(home) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
-        _ => path.to_string(),
-    }
 }
 
 /// How long ago an ISO 8601 time was ("2026-12-08T10:20:30.5+00:00", "…Z"): "5 min ago", "3 h ago",
@@ -2486,7 +2489,5 @@ mod tests {
         assert_eq!(ago("2026-12-08T10:20:30Z", t + 3 * 3_600_000).as_deref(), Some("3 h ago"));
         assert_eq!(ago("2026-12-08T10:20:30Z", t + 30 * 3_600_000).as_deref(), Some("yesterday"));
         assert_eq!(ago("2026-12-08T10:20:30Z", t + 40 * 86_400_000).as_deref(), Some("2026-12-08"));
-        assert_eq!(short_path("/Users/me/work", "/Users/me"), "~/work");
-        assert_eq!(short_path("/Users/meow", "/Users/me"), "/Users/meow");
     }
 }
