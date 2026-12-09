@@ -80,13 +80,22 @@ cargo test
 macOS and Linux (Wayland or X11). On Linux GPUI draws with Vulkan, or with OpenGL where there is no Vulkan; the
 headless render ran on an Intel HD 3000 through OpenGL.
 
+To install it as an app:
+
+- macOS: `scripts/install-macos.sh` builds the release and installs **Agent Client.app** in /Applications (or
+  ~/Applications), so Spotlight, Launchpad and the Dock have it, with `~/.local/bin/agent-client` a symlink to its
+  binary. The app opens a window on the local Hermes in your home folder (`AGENT=...` for another command). It goes
+  through a login shell for your PATH, since Finder starts apps with launchd's.
+- Linux: copy the binary to `~/.local/bin/agent-client`, then run `scripts/install-linux.sh` (below).
+
 ### The icon
 
 <img src="assets/app-icon-128.png" width="64" alt="">
 
 On macOS the binary sets its own Dock icon (`assets/app-icon-512.png`, built in). On Linux the window's app id is
 `agent-client`: `scripts/install-linux.sh` puts the icon in your hicolor theme and writes a desktop entry for
-`~/.local/bin/agent-client` (`BIN=...` for another path), so launchers list it and its window gets the icon.
+`~/.local/bin/agent-client` (`BIN=...` for another path) with `~/.local/bin/hermes-acp` named in full (`AGENT=...`),
+so launchers list it and its window gets the icon.
 
 The speech bubble is a render of the local Z-Image Turbo model and the tile is drawn around it; how, and the
 prompt, are in `scripts/app-icon.py`, which makes the three PNGs in `assets/` from the render.
@@ -193,6 +202,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |
 | `src/shot.rs` | the headless render |
 | `scripts/app-icon.py`, `assets/` | the app icon: how it is made, the PNGs |
+| `scripts/install-macos.sh` | Agent Client.app, on macOS |
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 
 ## License

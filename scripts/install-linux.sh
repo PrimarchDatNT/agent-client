@@ -2,10 +2,13 @@
 # Linux: the app icon (assets/app-icon.png, the 1024 px master scripts/app-icon.py makes) into the user's hicolor
 # theme at the usual sizes, and a desktop entry, so launchers list the app and its window (app_id agent-client)
 # gets the icon. PNG only, as claude-sessions installs its own. Needs rsvg-convert (it resizes through a wrapper
-# SVG). The entry runs BIN (default ~/.local/bin/agent-client) in $HOME with the local hermes-acp.
+# SVG). The entry runs BIN (default ~/.local/bin/agent-client) in $HOME with the local hermes-acp: AGENT, by default
+# ~/.local/bin/hermes-acp named in full (a desktop session's PATH may not have ~/.local/bin).
 set -e
 cd "$(dirname "$0")/.."
 BIN="${BIN:-$HOME/.local/bin/agent-client}"
+AGENT="${AGENT:-$HOME/.local/bin/hermes-acp}"
+[ -x "$AGENT" ] || AGENT=hermes-acp
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 ICONS="$DATA/icons/hicolor"
 T="$(mktemp -d)"
@@ -26,7 +29,7 @@ cat >"$DATA/applications/agent-client.desktop" <<EOF
 Type=Application
 Name=Agent Client (Hermes)
 Comment=Chat with Hermes over ACP, beside its model API trace and trajectory
-Exec="$BIN" --cwd "$HOME"
+Exec="$BIN" --cwd "$HOME" -- "$AGENT"
 Icon=agent-client
 Terminal=false
 Categories=Development;
