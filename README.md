@@ -99,8 +99,8 @@ On macOS the binary sets its own Dock icon (`assets/app-icon-512.png`, built in)
 `~/.local/bin/agent-client` (`BIN=...` for another path) with `~/.local/bin/hermes-acp` named in full (`AGENT=...`),
 so launchers list it and its window gets the icon.
 
-The speech bubble is a render of the local Z-Image Turbo model and the tile is drawn around it; how, and the
-prompt, are in `scripts/app-icon.py`, which makes the three PNGs in `assets/` from the render.
+The icon is drawn in code, in one set with tre-term's and Claude Sessions': `scripts/app-icon.py` writes it as SVG
+and renders the three PNGs in `assets/` with `rsvg-convert`.
 
 ## Run
 

@@ -1,153 +1,126 @@
-"""Makes the agent-client icon: assets/app-icon.png (1024 px, the master the installers resize), assets/app-icon-512.png
+"""Draws the agent-client icon: assets/app-icon.png (1024 px, the master the installers resize), assets/app-icon-512.png
 (embedded: the macOS Dock icon) and assets/app-icon-128.png.
 
-The icon is a square ceramic tile, drawn here and not by the model (the model rounds every tile it draws): flat faces,
-sharp edges, a narrow mitered chamfer, the front and right sides of a thin slab, a glazed top and a soft shadow, in
-the macOS icon grid (824 px of content on 1024). On it lies a speech bubble with three bars like a timeline (the
-chat, and its Trajectory tab), cut with the shadow it casts from a Z-Image Turbo render (q8, 9 steps, run with
-mflux on a Mac; the render's own tile is thrown away):
+Drawn here as SVG and rendered with rsvg-convert, in one style with the icons of tre-term and Claude Sessions: a blue
+tile with rounded corners and a soft light from the top; on it a light card at the top right showing the app (the
+conversation as a timeline of steps, the Trajectory tab, in green, yellow and blue bars) and a glossy badge at the
+bottom left with a white speech bubble holding a spark (the agent), each with a soft shadow. The tile is 824 px on
+the 1024 canvas with a shadow under it (the macOS icon grid).
 
-  1. 768 x 768, seed 23, PROMPT;
-  2. that image Lanczos-scaled to 1280 x 1280, then image-to-image at 1280 with strength 0.5 (same prompt and seed):
-     mflux-generate-z-image-turbo --model z-image-turbo-q8 --prompt "$PROMPT" --width 1280 --height 1280 \\
-         --steps 9 --seed 23 --image-path up1280.png --image-strength 0.5 --vae-tiling --output render.png
-  3. python3 scripts/app-icon.py render.png      # writes the three PNGs; needs opencv-python and numpy
-
-THICK and CHAMFER (env, px at 1024) set the slab's sides and bevel: 10 and 4.
+    python3 scripts/app-icon.py      # needs rsvg-convert (librsvg)
 """
+import math
 import os
-import sys
+import subprocess
+import tempfile
 
-import cv2
-import numpy as np
+# tile, badge and card ink: blue; the timeline's bars: green, yellow, blue
+TOP, BOTTOM, DEEP, INK = "#5AB0FF", "#1F6BF2", "#0B3C9E", "#2F7BF5"
+BARS = ["#1BAF5A", "#EFA200", "#2F7BF5"]
 
-PROMPT = (
-    "A single 3D app icon on a plain seamless light gray background, seen straight from the front. On the plain "
-    "background lies a thick square glossy ceramic tile in vivid deep cobalt blue, like a glazed floor tile: perfectly "
-    "flat top face, straight vertical sides, a crisp narrow beveled edge and only slightly rounded corners, centered "
-    "and filling most of the frame. On the tile sits a big glossy white speech bubble lying flat on the tile, seen "
-    "straight from the front, a plain rounded rectangle with evenly rounded corners and a small tail at its lower "
-    "left, with nothing attached to its sides; on the bubble's face three short horizontal rounded bars stacked like a "
-    "timeline, the top one bright green and longest, the middle one amber yellow, the bottom one sky blue and "
-    "shortest, all starting at the same left edge. Clean 3D render, glossy glazed ceramic and plastic materials, "
-    "crisp straight edges, soft studio lighting, smooth specular highlights, vibrant saturated colors, high detail, "
-    "no text, no letters."
-)
-
-THICK = int(os.environ.get("THICK", "10"))
-CHAMFER = int(os.environ.get("CHAMFER", "4"))
-SS = 2  # drawn at 2x, then scaled down: antialiased edges
+W = 1024
+TILE_RX = 236
+CX0, CY0, CW, CH, CRX = 388, 150, 500, 580, 58  # card
+BX, BY, BS, BRX = 112, 468, 440, 104  # badge
+GX, GY = BX + BS / 2, BY + BS / 2  # glyph center
+GRID, GRID_AT = 824, 100  # the tile's size and margin on the 1024 canvas
 
 
-def find_tile(src):
-    """the render's blue tile: its box (x0, y0, x1, y1) and the mask of its pixels"""
-    hsv = cv2.cvtColor(src, cv2.COLOR_BGR2HSV)
-    blue = (hsv[..., 0] > 100) & (hsv[..., 0] < 130) & (hsv[..., 1] > 120)
-    ys, xs = np.where(blue)
-    return (np.percentile(xs, 1), np.percentile(ys, 1), np.percentile(xs, 99), np.percentile(ys, 99)), blue, hsv
+def line(x1, y1, x2, y2, color, op=1.0, w=24):
+    return (f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="{color}" stroke-opacity="{op}" '
+            f'stroke-width="{w}" stroke-linecap="round"/>')
 
 
-def bubble_mask(src):
-    """255 over the bubble, its wings and the shadow it casts; the tile's box and color"""
-    H, W = src.shape[:2]
-    box, blue, hsv = find_tile(src)
-    m = int(0.03 * W)
-    inner = np.zeros((H, W), np.uint8)
-    inner[int(box[1]) + m:int(box[3]) - m, int(box[0]) + m:int(box[2]) - m] = 1
-    light = ((hsv[..., 1] < 50) & (hsv[..., 2] > 170) & (inner > 0)).astype(np.uint8)
-    light = cv2.morphologyEx(light, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(light, 8)
-    keep = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > W * W * 0.0005]
-    pts = np.vstack([np.column_stack(np.where(lab == i)[::-1]) for i in keep]).astype(np.int32)
-    mask = np.zeros((H, W), np.uint8)
-    cv2.drawContours(mask, [cv2.convexHull(pts)], -1, 255, cv2.FILLED)
-    k = int(0.02 * W)
-    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * k + 1, 2 * k + 1)))
-    # the shadow it casts falls down and to the right: take it along
-    mask |= cv2.warpAffine(mask, np.float32([[1, 0, k * 0.4], [0, 1, k * 0.8]]), (W, H))
-    tile = np.median(src[blue & (mask == 0)], axis=0)
-    return mask, box, tile, k
+def rrect(x, y, w, h, rx, fill, op=1.0):
+    return f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{rx}" fill="{fill}" fill-opacity="{op}"/>'
 
 
-def fill(img, pts, color):
-    """a polygon in a color over img (BGRA float), antialiased; returns its coverage"""
-    layer = np.zeros(img.shape[:2], np.uint8)
-    cv2.fillPoly(layer, [np.int32(np.round(pts))], 255, cv2.LINE_AA)
-    a = layer.astype(np.float32)[..., None] / 255
-    img[..., :3] = img[..., :3] * (1 - a) + np.array(color, np.float32) * a
-    img[..., 3:] = np.maximum(img[..., 3:], a * 255)
-    return a
+def circle(x, y, r, fill, op=1.0):
+    return f'<circle cx="{x}" cy="{y}" r="{r}" fill="{fill}" fill-opacity="{op}"/>'
 
 
-def icon(render):
-    """the 1024 px RGBA icon (straight alpha) from the final render"""
-    src = cv2.imread(render)
-    mask, tbox, tile, k = bubble_mask(src)
-    alpha = cv2.GaussianBlur(mask, (0, 0), k * 0.35).astype(np.float32) / 255
-    bx, by, bw, bh = cv2.boundingRect((alpha > 0.01).astype(np.uint8))
-    bub, bub_a = src[by:by + bh, bx:bx + bw].astype(np.float32), alpha[by:by + bh, bx:bx + bw]
-
-    S, N = SS, 1024 * SS
-    T = tile.astype(np.float32)
-    img = np.zeros((N, N, 4), np.float32)
-    d = THICK * S
-    dx, dy = d * 0.32, d  # seen from above and a little left: the front and right sides show
-    s = 824 * S - d
-    x0, y0 = 100 * S + (824 * S - (s + dx)) / 2, 100 * S + (824 * S - (s + dy)) / 2
-    x1, y1 = x0 + s, y0 + s
-    c = CHAMFER * S
-    outline = [[x0, y0], [x1, y0], [x1 + dx, y0 + dy], [x1 + dx, y1 + dy], [x0 + dx, y1 + dy], [x0, y1]]
-    sil = np.zeros((N, N), np.uint8)
-    cv2.fillPoly(sil, [np.int32(outline)], 255)
-    shadow = cv2.GaussianBlur(cv2.warpAffine(sil, np.float32([[1, 0, 6 * S], [0, 1, 16 * S]]), (N, N)), (0, 0), 20 * S)
-    img[..., 3] = shadow.astype(np.float32) * 0.34
-    # the sides, flat and darker; the chamfer as four mitered bands; then the flat glazed face
-    fill(img, [[x0, y1], [x1, y1], [x1 + dx, y1 + dy], [x0 + dx, y1 + dy]], T * 0.50)
-    fill(img, [[x1, y0], [x1 + dx, y0 + dy], [x1 + dx, y1 + dy], [x1, y1]], T * 0.64)
-    fill(img, [[x0, y0], [x1, y0], [x1 - c, y0 + c], [x0 + c, y0 + c]], np.clip(T * 1.45 + 18, 0, 255))
-    fill(img, [[x0, y0], [x0 + c, y0 + c], [x0 + c, y1 - c], [x0, y1]], np.clip(T * 1.22 + 8, 0, 255))
-    fill(img, [[x1, y0], [x1, y1], [x1 - c, y1 - c], [x1 - c, y0 + c]], T * 0.82)
-    fill(img, [[x0, y1], [x0 + c, y1 - c], [x1 - c, y1 - c], [x1, y1]], T * 0.72)
-    fx0, fy0, fx1, fy1 = x0 + c, y0 + c, x1 - c, y1 - c
-    face = fill(img, [[fx0, fy0], [fx1, fy0], [fx1, fy1], [fx0, fy1]], T)
-    # the glaze: lighter toward the top left, a broad soft reflection
-    yy, xx = np.mgrid[0:N, 0:N].astype(np.float32)
-    shade = (1.10 - 0.18 * ((xx - fx0) + (yy - fy0)) / (2 * (fx1 - fx0)))[..., None]
-    gloss = np.exp(-(((xx - fx0) * 0.55 + (yy - fy0) - 0.10 * s) / (0.16 * s)) ** 2)[..., None] * 0.10
-    img[..., :3] = img[..., :3] * (1 - face) + np.clip(T * shade + 255 * gloss, 0, 255) * face
-    cv2.line(img, (int(x0), int(y0)), (int(x1), int(y0)), (255, 255, 255, 255), max(1, S), cv2.LINE_AA)
-    # the bubble, as large and where it sat on the render's tile
-    scale = (fx1 - fx0) / ((tbox[2] - tbox[0]) * 0.94)
-    w, h = int(bw * scale), int(bh * scale)
-    b = cv2.resize(bub, (w, h), interpolation=cv2.INTER_LANCZOS4)
-    a = cv2.resize(bub_a, (w, h), interpolation=cv2.INTER_LINEAR)[..., None]
-    cx = fx0 + ((bx + bw / 2) - tbox[0]) / (tbox[2] - tbox[0]) * (fx1 - fx0)
-    cy = fy0 + ((by + bh / 2) - tbox[1]) / (tbox[3] - tbox[1]) * (fy1 - fy0)
-    px0, py0 = int(cx - w / 2), int(cy - h / 2)
-    region = img[py0:py0 + h, px0:px0 + w]
-    region[..., :3] = region[..., :3] * (1 - a) + np.clip(b, 0, 255) * a
-    img = cv2.resize(img, (1024, 1024), interpolation=cv2.INTER_AREA)
-    return np.clip(img, 0, 255).round().astype(np.uint8)
+def card(ink):
+    """The app: the agent and the session's title, then its steps as bars on a timeline."""
+    s = [circle(456, 214, 26, ink, 0.85), line(502, 214, 720, 214, ink, 0.72, 22)]
+    s += [line(456, 270, 456, 640, ink, 0.3, 8)]
+    for (y, x2), c in zip(((302, 826), (382, 732), (462, 792)), BARS):
+        s.append(circle(456, y, 14, c))
+        s.append(rrect(490, y - 22, x2 - 490, 44, 22, c))
+    for (y, x2), c in zip(((552, 826), (632, 742)), (BARS[2], BARS[1])):
+        s.append(rrect(612, y - 22, x2 - 612, 44, 22, c))
+    return "".join(s)
 
 
-def small(big, n):
-    """assets/app-icon-N.png from the master"""
-    # premultiplied for the downscale, so the transparent edge doesn't pull in black
-    f = big.astype(np.float32)
-    f[..., :3] *= f[..., 3:] / 255
-    f = cv2.resize(f, (n, n), interpolation=cv2.INTER_AREA)
-    f[..., :3] /= np.maximum(f[..., 3:], 1e-3) / 255
-    cv2.imwrite(f"assets/app-icon-{n}.png", np.clip(f, 0, 255).round().astype(np.uint8), [cv2.IMWRITE_PNG_COMPRESSION, 9])
+def glyph():
+    """A speech bubble with a four-pointed spark cut in the badge's color."""
+    x, y = GX - 128, GY - 112
+    bubble = (rrect(x, y, 256, 188, 74, "#fff")
+              + f'<path d="M {x + 40},{y + 150} L {x + 14},{y + 226} L {x + 112},{y + 176} Z" fill="#fff" stroke="#fff" '
+              f'stroke-width="14" stroke-linejoin="round"/>')
+    cx, cy, r = GX, y + 94, 62
+    spark = (f'<path d="M {cx},{cy - r} Q {cx + 9},{cy - 9} {cx + r},{cy} Q {cx + 9},{cy + 9} {cx},{cy + r} '
+             f'Q {cx - 9},{cy + 9} {cx - r},{cy} Q {cx - 9},{cy - 9} {cx},{cy - r} Z" fill="{BOTTOM}"/>')
+    return bubble + spark
 
 
-def main(render):
-    big = icon(render)
-    cv2.imwrite("assets/app-icon.png", big, [cv2.IMWRITE_PNG_COMPRESSION, 9])
-    small(big, 512)
-    small(big, 128)
+def tile():
+    big = f"translate({GX},{GY}) scale(1.16) translate({-GX},{-GY})"
+    return f"""
+<defs>
+  <clipPath id="clip"><rect width="{W}" height="{W}" rx="{TILE_RX}"/></clipPath>
+  <linearGradient id="tg" x1="0.2" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="{TOP}"/><stop offset="1" stop-color="{BOTTOM}"/></linearGradient>
+  <radialGradient id="th" cx="0.22" cy="0.06" r="0.85"><stop offset="0" stop-color="#fff" stop-opacity="0.30"/><stop offset="0.6" stop-color="#fff" stop-opacity="0"/></radialGradient>
+  <linearGradient id="tb" x1="0" y1="0" x2="0" y2="1"><stop offset="0.80" stop-color="{DEEP}" stop-opacity="0"/><stop offset="1" stop-color="{DEEP}" stop-opacity="0.30"/></linearGradient>
+  <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.55"/><stop offset="0.22" stop-color="#fff" stop-opacity="0"/><stop offset="0.85" stop-color="#fff" stop-opacity="0"/><stop offset="1" stop-color="{DEEP}" stop-opacity="0.35"/></linearGradient>
+  <linearGradient id="cg" x1="0" y1="0" x2="0.8" y2="1"><stop offset="0" stop-color="#fff" stop-opacity="0.96"/><stop offset="1" stop-color="#fff" stop-opacity="0.80"/></linearGradient>
+  <radialGradient id="bh" cx="0.25" cy="0.05" r="0.9"><stop offset="0" stop-color="#fff" stop-opacity="0.28"/><stop offset="0.6" stop-color="#fff" stop-opacity="0"/></radialGradient>
+  <filter id="blur24" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="24"/></filter>
+  <filter id="blur14" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="14"/></filter>
+  <filter id="blur6" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="6"/></filter>
+</defs>
+<g clip-path="url(#clip)">
+  <rect width="{W}" height="{W}" fill="url(#tg)"/>
+  <rect width="{W}" height="{W}" fill="url(#th)"/>
+  <rect width="{W}" height="{W}" fill="url(#tb)"/>
+  <rect x="{CX0}" y="{CY0 + 18}" width="{CW}" height="{CH}" rx="{CRX}" fill="{DEEP}" fill-opacity="0.22" filter="url(#blur14)"/>
+  <rect x="{CX0}" y="{CY0}" width="{CW}" height="{CH}" rx="{CRX}" fill="url(#cg)"/>
+  <rect x="{CX0 + 2}" y="{CY0 + 2}" width="{CW - 4}" height="{CH - 4}" rx="{CRX - 2}" fill="none" stroke="#fff" stroke-opacity="0.7" stroke-width="3"/>
+  {card(INK)}
+  <rect x="{BX}" y="{BY + 26}" width="{BS}" height="{BS}" rx="{BRX}" fill="{DEEP}" fill-opacity="0.50" filter="url(#blur24)"/>
+  <rect x="{BX}" y="{BY}" width="{BS}" height="{BS}" rx="{BRX}" fill="url(#tg)"/>
+  <rect x="{BX}" y="{BY}" width="{BS}" height="{BS}" rx="{BRX}" fill="url(#bh)"/>
+  <rect x="{BX + 3}" y="{BY + 3}" width="{BS - 6}" height="{BS - 6}" rx="{BRX - 3}" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <g transform="translate(0,9)" opacity="0.32" filter="url(#blur6)"><g transform="{big}">{glyph().replace('#fff', DEEP)}</g></g>
+  <g transform="{big}">{glyph()}</g>
+  <rect x="3" y="3" width="{W - 6}" height="{W - 6}" rx="{TILE_RX - 3}" fill="none" stroke="url(#rim)" stroke-width="6"/>
+</g>"""
+
+
+def svg():
+    k = GRID / W
+    r = TILE_RX * k
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{W}" viewBox="0 0 {W} {W}">
+<defs>
+  <filter id="sh1" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="28"/></filter>
+  <filter id="sh2" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="10"/></filter>
+</defs>
+<rect x="{GRID_AT}" y="{GRID_AT + 20}" width="{GRID}" height="{GRID}" rx="{r}" fill="#000" fill-opacity="0.22" filter="url(#sh1)"/>
+<rect x="{GRID_AT}" y="{GRID_AT + 8}" width="{GRID}" height="{GRID}" rx="{r}" fill="#000" fill-opacity="0.22" filter="url(#sh2)"/>
+<g transform="translate({GRID_AT},{GRID_AT}) scale({k})">{tile()}</g>
+</svg>
+"""
+
+
+def main():
+    os.chdir(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+    with tempfile.TemporaryDirectory() as t:
+        src = os.path.join(t, "icon.svg")
+        with open(src, "w") as f:
+            f.write(svg())
+        for name, n in (("app-icon.png", 1024), ("app-icon-512.png", 512), ("app-icon-128.png", 128)):
+            subprocess.run(["rsvg-convert", "-w", str(n), "-h", str(n), src, "-o", os.path.join("assets", name)], check=True)
+    print("assets/app-icon.png, assets/app-icon-512.png, assets/app-icon-128.png")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        sys.exit(__doc__)
-    main(sys.argv[1])
+    main()
