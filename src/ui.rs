@@ -13,7 +13,7 @@ use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolCallStatus, To
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
-    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, Anchor, anchored, deferred, div, img, list, px,
+    ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, WindowId, Anchor, anchored, deferred, div, img, list, px,
 };
 use std::sync::Arc;
 use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
@@ -124,6 +124,9 @@ pub struct ChatView {
     tree_scroll: ScrollHandle,
     inspect_scroll: ScrollHandle,
     input: Entity<TextareaState>,
+    /// the window the inputs above were made in: their focus/blur listeners are bound to it, so a view
+    /// rendered in a new window (reopened from the tray) gets new inputs, the text copied over
+    input_window: WindowId,
     /// the service connection this session goes through (none in screenshots)
     hub: Option<WeakEntity<Hub>>,
     /// the service's id of the session
@@ -172,24 +175,8 @@ impl ChatView {
         let trace_list = ListState::new(trace_rows.len(), ListAlignment::Top, px(600.));
         trace_list.set_follow_mode(FollowMode::Tail);
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message Hermes…").submit_on_enter(true));
-        let sub = cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { shift: false, .. } = ev {
-                let text = input.read(cx).value().to_string();
-                if text.trim().is_empty() || this.state != State::Ready || !this.connected(cx) {
-                    return;
-                }
-                input.update(cx, |s, cx| s.set_value("", window, cx));
-                this.send(text, cx);
-            }
-        });
         let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
-        let search = cx.subscribe(&traj_query, |this: &mut Self, input, ev: &InputEvent, cx| {
-            if let InputEvent::Change = ev {
-                this.traj_q = input.read(cx).value().trim().to_lowercase();
-                this.refresh_ledger();
-                cx.notify();
-            }
-        });
+        let input_window = window.window_handle().window_id();
         let traj_list = ListState::new(0, ListAlignment::Top, px(600.));
         traj_list.set_follow_mode(FollowMode::Tail);
         let state = if link.is_some() { State::Starting } else { State::Ready };
@@ -228,6 +215,7 @@ impl ChatView {
             tree_scroll: ScrollHandle::new(),
             inspect_scroll: ScrollHandle::new(),
             input,
+            input_window,
             hub,
             sid: info.sid,
             last_seq: 0,
@@ -242,10 +230,36 @@ impl ChatView {
             session: String::new(),
             turn_started: None,
             started: Instant::now(),
-            _subs: vec![sub, search],
+            _subs: vec![],
         };
+        this.subscribe_inputs(window, cx);
         this.refresh_ledger();
         this
+    }
+
+    /// The subscriptions the composer and the search box need; `_subs` holds them for the view's life. Made
+    /// anew with every window the inputs are mounted in (they are remounted after a tray reopen, see `render`).
+    fn subscribe_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.input.clone();
+        let sub = cx.subscribe_in(&input, window, |this: &mut Self, input, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { shift: false, .. } = ev {
+                let text = input.read(cx).value().to_string();
+                if text.trim().is_empty() || this.state != State::Ready || !this.connected(cx) {
+                    return;
+                }
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                this.send(text, cx);
+            }
+        });
+        let traj_query = self.traj_query.clone();
+        let search = cx.subscribe(&traj_query, |this: &mut Self, input, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                this.traj_q = input.read(cx).value().trim().to_lowercase();
+                this.refresh_ledger();
+                cx.notify();
+            }
+        });
+        self._subs = vec![sub, search];
     }
 
     /// The view of one of the service's sessions; its events come through the hub (`on_logged`).
@@ -1588,7 +1602,22 @@ impl ChatView {
 }
 
 impl Render for ChatView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // the inputs' focus/blur listeners were bound to the window they were made in (the component
+        // subscribes once, in new): a view rendered in a new window — reopened from the tray — gets new
+        // inputs, with the text being typed copied over
+        if self.input_window != window.window_handle().window_id() {
+            self.input_window = window.window_handle().window_id();
+            let text = self.input.read_with(cx, |s, _| s.value().to_string());
+            let q = self.traj_query.read_with(cx, |s, _| s.value().to_string());
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message Hermes…").submit_on_enter(true));
+            input.update(cx, |s, cx| s.set_value(text, window, cx));
+            let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
+            traj_query.update(cx, |s, cx| s.set_value(q, window, cx));
+            self.input = input;
+            self.traj_query = traj_query;
+            self.subscribe_inputs(window, cx);
+        }
         let fonts = fonts(cx);
         let tree = (!self.tree_hidden(cx)).then(|| self.tree(cx));
         let main = self.main_pane(cx);
