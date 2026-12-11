@@ -45,9 +45,18 @@ pub fn rx() -> &'static Receiver<Ask> {
 /// prefix (command, options and host) hashed, never a host name as given.
 pub fn dbus_name(target: &crate::hub::Target) -> String {
     match target {
-        crate::hub::Target::Local => "io.github.AgentClient".to_string(),
+        crate::hub::Target::Local => local_name(std::env::var("AGENT_CLIENT_DIR").ok().as_deref()),
         // an element of a well-known name may not start with a digit: the bus refuses "…AgentClient.123"
         crate::hub::Target::Remote(prefix) => format!("io.github.AgentClient.h{:016x}", fnv1a(&prefix.join(" "))),
+    }
+}
+
+/// The local target's name. One app per agent service: a service of its own (`AGENT_CLIENT_DIR`, as a test
+/// run beside the user's app has) is an app of its own, with its own name, tray icon and windows.
+fn local_name(service_dir: Option<&str>) -> String {
+    match service_dir {
+        Some(d) if !d.is_empty() => format!("io.github.AgentClient.d{:016x}", fnv1a(d)),
+        _ => "io.github.AgentClient".to_string(),
     }
 }
 
@@ -315,7 +324,18 @@ mod tests {
 
     #[test]
     fn local_target_has_the_plain_name() {
-        assert_eq!(dbus_name(&crate::hub::Target::Local), "io.github.AgentClient");
+        assert_eq!(local_name(None), "io.github.AgentClient");
+        assert_eq!(local_name(Some("")), "io.github.AgentClient");
+    }
+
+    #[test]
+    fn a_service_of_its_own_is_an_app_of_its_own() {
+        let a = local_name(Some("/tmp/test-a"));
+        assert_ne!(a, local_name(None));
+        assert_ne!(a, local_name(Some("/tmp/test-b")));
+        assert_eq!(a, local_name(Some("/tmp/test-a")));
+        #[cfg(target_os = "linux")]
+        assert!(zbus::names::WellKnownName::try_from(a.as_str()).is_ok(), "{a}");
     }
 
     #[test]
