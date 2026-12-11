@@ -129,6 +129,10 @@ fn gui(a: Args) {
         None => (hub::Target::Local, a.agent.clone()),
     };
     let (launch, cwd, host) = (a.agent.clone(), a.cwd.display().to_string(), api::host(&a.agent));
+    // one app per target: a second start asks the first to show its window and leaves
+    if !tray::first_instance(&tray::dbus_name(&target)) {
+        return;
+    }
     gpui_platform::application().run(move |cx| {
         #[cfg(target_os = "macos")]
         dock_icon();

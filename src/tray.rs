@@ -40,8 +40,27 @@ pub fn wait(d: Duration) -> Option<Ask> {
     asks().rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(d).ok()
 }
 
+/// One D-Bus name per target — local is one, each ssh host is one — as D-Bus spells the last element: the
+/// prefix (command, options and host) hashed, never a host name as given.
+pub fn dbus_name(target: &crate::hub::Target) -> String {
+    match target {
+        crate::hub::Target::Local => "io.github.AgentClient".to_string(),
+        crate::hub::Target::Remote(prefix) => format!("io.github.AgentClient.{}", fnv1a(&prefix.join(" "))),
+    }
+}
+
+/// FNV-1a 64-bit: deterministic across builds and releases, unlike the standard library's hashers.
+fn fnv1a(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 #[cfg(target_os = "linux")]
-pub use linux::{can_hide, start};
+pub use linux::{can_hide, first_instance, start};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
@@ -49,9 +68,12 @@ mod other {
     pub fn can_hide() -> bool {
         false
     }
+    pub fn first_instance(_name: &str) -> bool {
+        true
+    }
 }
 #[cfg(not(target_os = "linux"))]
-pub use other::{can_hide, start};
+pub use other::{can_hide, first_instance, start};
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -59,7 +81,6 @@ mod linux {
     use ksni::blocking::TrayMethods as _;
     use std::sync::OnceLock;
     use std::time::Duration;
-
     struct Icon;
 
     impl ksni::Tray for Icon {
@@ -165,5 +186,100 @@ mod linux {
         }
         let c = zbus::blocking::Connection::session()?;
         Ok(CONN.get_or_init(|| c))
+    }
+
+    const PATH: &str = "/io/github/AgentClient";
+
+    struct Remote;
+
+    #[zbus::interface(name = "io.github.AgentClient")]
+    impl Remote {
+        /// Another start of the app: show this one's window instead.
+        fn show(&self) {
+            ask(Ask::Show);
+        }
+    }
+
+    /// Takes the app's D-Bus name (one per target, see `dbus_name`). False when another app has it: it was
+    /// asked to show its window, and this one should leave. Without a session bus there's no telling: true.
+    pub fn first_instance(name: &str) -> bool {
+        use zbus::fdo::{RequestNameFlags, RequestNameReply};
+        static CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+        // the object first, then the name: a Show sent right after can't be lost
+        let conn = match zbus::blocking::connection::Builder::session().and_then(|b| b.serve_at(PATH, Remote)).and_then(|b| b.build()) {
+            Ok(c) => CONN.get_or_init(|| c),
+            Err(e) => {
+                eprintln!("agent-client: no D-Bus session ({e}); not checking for another window");
+                return true;
+            }
+        };
+        for _ in 0..40 {
+            let taken = match conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
+                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => return true,
+                Ok(_) | Err(zbus::Error::NameTaken) => true,
+                Err(e) => {
+                    eprintln!("agent-client: D-Bus name {name}: {e}; not checking for another window");
+                    return true;
+                }
+            };
+            if taken {
+                match show_other(name) {
+                    // shown, or alive but slow to answer: it's there
+                    Some(true) | None => return false,
+                    // the name is going away (the old process of a restart in place): once more
+                    Some(false) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+        }
+        // held all along by something that doesn't answer: rather no window than the same sessions twice
+        eprintln!("agent-client: {name} is held by another process that doesn't answer; leaving");
+        false
+    }
+
+    /// Asks the app holding the name to show itself: Some(true) done, Some(false) nobody answers to the name,
+    /// None no answer within 2 s.
+    fn show_other(name: &str) -> Option<bool> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let name = name.to_string();
+        std::thread::spawn(move || {
+            let r = (|| -> zbus::Result<()> {
+                let c = zbus::blocking::Connection::session()?;
+                c.call_method(Some(name.as_str()), PATH, Some(name.as_str()), "Show", &())?;
+                Ok(())
+            })();
+            if let Err(e) = &r {
+                eprintln!("agent-client: asking the other window to show: {e}");
+            }
+            let _ = tx.send(r.is_ok());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_target_has_the_plain_name() {
+        assert_eq!(dbus_name(&crate::hub::Target::Local), "io.github.AgentClient");
+    }
+
+    #[test]
+    fn each_remote_target_has_its_own_name() {
+        let a = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "hp".into()]));
+        let b = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "mac".into()]));
+        assert_ne!(a, b);
+        assert_ne!(a, dbus_name(&crate::hub::Target::Local));
+        // the same target, however written, takes the same name
+        assert_eq!(a, dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "hp".into()])));
+    }
+
+    #[test]
+    fn remote_name_is_a_valid_dbus_element() {
+        let n = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "-p".into(), "22".into(), "host".into()]));
+        let last = n.rsplit('.').next().unwrap();
+        assert!(!last.is_empty());
+        assert!(last.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }
