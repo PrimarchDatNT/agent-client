@@ -28,6 +28,7 @@ mod shot;
 mod style;
 mod thread;
 mod trajectory;
+mod tray;
 mod ui;
 
 use std::io::Write;
@@ -120,8 +121,6 @@ fn dock_icon() {
 
 fn gui(a: Args) {
     use gpui::prelude::*;
-    use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
-    use gpui_component::Root;
 
     // the service runs where the agent does: here, or on the ssh host, with the command that follows the host
     let (target, agent) = match api::ssh_prefix(&a.agent) {
@@ -134,29 +133,68 @@ fn gui(a: Args) {
         dock_icon();
         gpui_component::init(cx);
         style::init(cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // macOS: the traffic lights over the tree's header, as claude-sessions has them
-            titlebar: Some(TitlebarOptions {
-                title: Some("Agent client".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(13.), px(13.))),
-            }),
-            window_min_size: Some(size(px(760.), px(480.))),
-            // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
-            app_id: Some("agent-client".into()),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
-            cx.new(|cx| Root::new(hub, window, cx))
+        // the hub outlives its window: closed to the tray, the window goes, the hub (its state and the
+        // service connection) goes on, and a new window is made around it
+        let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
+        tray::start();
+        open_window(hub.clone(), cx);
+        // with a tray, closing the window ends only the window (the tray icon brings it back); without
+        // one, the app quits as before
+        cx.on_window_closed(|cx, _| {
+            if !tray::can_hide() {
+                cx.quit();
+            }
         })
-        .detach_and_log_err(cx);
-        // the sessions stay in the service: closing the window ends only the window
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        .detach();
+        // what the tray asks of the app, while the window is open or closed
+        cx.spawn(async move |cx| {
+            loop {
+                match tray::wait(std::time::Duration::from_millis(250)) {
+                    Some(tray::Ask::Show) => {
+                        cx.update(|cx| {
+                            if cx.active_window().is_none() {
+                                open_window(hub.clone(), cx);
+                                cx.activate(true);
+                            }
+                        });
+                    }
+                    Some(tray::Ask::Quit) => {
+                        cx.update(|cx| cx.quit());
+                        break;
+                    }
+                    None => {}
+                }
+            }
+        })
+        .detach();
         cx.activate(true);
     });
+}
+
+/// The chat window around the hub (new each time it is closed to the tray and shown again).
+fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
+    use gpui::prelude::*;
+    use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+    use gpui_component::Root;
+
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // macOS: the traffic lights over the tree's header, as claude-sessions has them
+        titlebar: Some(TitlebarOptions {
+            title: Some("Agent client".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(13.), px(13.))),
+        }),
+        window_min_size: Some(size(px(760.), px(480.))),
+        // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
+        app_id: Some("agent-client".into()),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| Root::new(hub.clone(), window, cx))
+    })
+    .detach_and_log_err(cx);
 }
 
 /// One prompt without a window: every event printed as it arrives.
