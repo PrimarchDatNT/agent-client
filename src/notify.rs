@@ -4,8 +4,7 @@
 //!
 //! `decide` is the whole "when to notify" rule, pure: it is what the unit tests pin down.
 
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::Mutex;
 
 use crate::proto::{SessionInfo, Status};
 
@@ -45,18 +44,6 @@ pub fn describe(info: &SessionInfo) -> String {
         return info.first_prompt.chars().take(120).collect();
     }
     info.cwd.clone()
-}
-
-/// Whether the window is on screen, and whether it has the OS focus: kept by `main.rs`, read when a session
-/// list arrives.
-pub struct WindowState {
-    pub open: AtomicBool,
-    pub focused: AtomicBool,
-}
-
-pub fn window_state() -> &'static Arc<WindowState> {
-    static STATE: OnceLock<Arc<WindowState>> = OnceLock::new();
-    STATE.get_or_init(|| Arc::new(WindowState { open: AtomicBool::new(false), focused: AtomicBool::new(false) }))
 }
 
 /// session ids whose notification was clicked, for the app's loop in `main.rs`

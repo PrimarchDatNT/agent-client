@@ -5,8 +5,9 @@
 //! Without a tray (no StatusNotifierHost on the session bus), closing the window quits as before
 //! (`main.rs` asks `can_hide` in its window-closed handler).
 
-use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
+
+use async_channel::{Receiver, Sender};
 
 /// What the tray asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -18,25 +19,26 @@ pub enum Ask {
 }
 
 struct Asks {
-    tx: Mutex<Sender<Ask>>,
-    rx: Mutex<Receiver<Ask>>,
+    tx: Sender<Ask>,
+    rx: Receiver<Ask>,
 }
 
 fn asks() -> &'static Asks {
     static ASKS: OnceLock<Asks> = OnceLock::new();
     ASKS.get_or_init(|| {
-        let (tx, rx) = channel();
-        Asks { tx: Mutex::new(tx), rx: Mutex::new(rx) }
+        let (tx, rx) = async_channel::unbounded();
+        Asks { tx, rx }
     })
 }
 
 pub fn ask(a: Ask) {
-    let _ = asks().tx.lock().unwrap_or_else(|e| e.into_inner()).send(a);
+    let _ = asks().tx.try_send(a);
 }
 
-/// The next ask, if one came. Never blocks: the app polls it on its UI thread (`main.rs`).
-pub fn next() -> Option<Ask> {
-    asks().rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().ok()
+/// The receiver the app's UI loop awaits (`main.rs`): it yields the UI thread between asks, and wakes only
+/// when one comes.
+pub fn rx() -> &'static Receiver<Ask> {
+    &asks().rx
 }
 
 /// One D-Bus name per target — local is one, each ssh host is one — as D-Bus spells the last element: the

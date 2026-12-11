@@ -145,43 +145,43 @@ fn gui(a: Args) {
         // service connection) goes on, and a new window is made around it
         let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
         tray::start();
-        open_window(hub.clone(), cx);
+        open_window(hub.clone(), cx).detach_and_log_err(cx);
         // with a tray, closing the window ends only the window (the tray icon brings it back); without
         // one, the app quits as before
         cx.on_window_closed(|cx, _| {
-            notify::window_state().open.store(false, std::sync::atomic::Ordering::Relaxed);
             if !tray::can_hide() {
                 cx.quit();
             }
         })
         .detach();
         // what the tray and the notifications ask of the app, while the window is open or closed. This runs on
-        // the UI thread: it awaits a timer between checks, never a blocking wait, or the event loop never gets
-        // the thread back and no window is drawn
+        // the UI thread: it awaits the channel (never a blocking wait, or the event loop never gets the thread
+        // back and no window is drawn), and every ask that came while a show was in flight counts once, so two
+        // Show requests at once (a double tray click, a notification click and its Show) make one window
         cx.spawn(async move |cx| {
-            loop {
-                // the window's OS focus, for the notification rule (notify when closed or not focused)
-                let focused = cx.update(|cx| match cx.active_window() {
-                    Some(w) => w.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false),
-                    None => false,
-                });
-                notify::window_state().focused.store(focused, std::sync::atomic::Ordering::Relaxed);
-                if let Some(sid) = notify::take_clicked() {
-                    cx.update(|cx| {
-                        show_window(&hub, cx);
-                        hub.update(cx, |h, cx| h.select(&sid, cx));
-                    });
+            while let Ok(first) = tray::rx().recv().await {
+                let mut show = matches!(first, tray::Ask::Show);
+                let mut quit = matches!(first, tray::Ask::Quit);
+                while let Ok(a) = tray::rx().try_recv() {
+                    show |= matches!(a, tray::Ask::Show);
+                    quit |= matches!(a, tray::Ask::Quit);
                 }
-                while let Some(ask) = tray::next() {
-                    match ask {
-                        tray::Ask::Show => cx.update(|cx| show_window(&hub, cx)),
-                        tray::Ask::Quit => {
-                            cx.update(|cx| cx.quit());
-                            return;
-                        }
+                if quit {
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                if show {
+                    // the window only exists in cx.windows() once the task ran: await it, so a Show right
+                    // after this one can't open a second window
+                    if let Some(task) = cx.update(|cx| show_window(&hub, cx))
+                        && let Err(e) = task.await
+                    {
+                        eprintln!("agent-client: opening the window: {e}");
+                    }
+                    if let Some(sid) = notify::take_clicked() {
+                        cx.update(|cx| hub.update(cx, |h, cx| h.select(&sid, cx)));
                     }
                 }
-                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             }
         })
         .detach();
@@ -191,18 +191,21 @@ fn gui(a: Args) {
 
 /// The window brought to the front, or made anew when it was closed to the tray. An open window that only
 /// lacks the focus is not "no window": `active_window()` is None then, and asking it made a second window.
-fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
-    match cx.windows().into_iter().next() {
+/// The task of making the window, when there is one: await it to be sure it exists.
+fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> Option<gpui::Task<anyhow::Result<gpui::WindowHandle<gpui_component::Root>>>> {
+    let task = match cx.windows().into_iter().next() {
         Some(w) => {
             let _ = w.update(cx, |_, window, _| window.activate_window());
+            None
         }
-        None => open_window(hub.clone(), cx),
-    }
+        None => Some(open_window(hub.clone(), cx)),
+    };
     cx.activate(true);
+    task
 }
 
 /// The chat window around the hub (new each time it is closed to the tray and shown again).
-fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
+fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> gpui::Task<anyhow::Result<gpui::WindowHandle<gpui_component::Root>>> {
     use gpui::prelude::*;
     use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
     use gpui_component::Root;
@@ -224,8 +227,6 @@ fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
     cx.open_window(options, move |window, cx| {
         cx.new(|cx| Root::new(hub.clone(), window, cx))
     })
-    .detach_and_log_err(cx);
-    notify::window_state().open.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One prompt without a window: every event printed as it arrives.

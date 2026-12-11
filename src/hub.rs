@@ -274,12 +274,10 @@ impl Hub {
                     self.list_folder(&s.cwd, cx);
                 }
                 // a status that changed now is worth a notification when the window is closed or not
-                // focused; the list replayed after a reconnect (same status as before) is not
-                let state = crate::notify::window_state();
-                let (open, focused) = (
-                    state.open.load(std::sync::atomic::Ordering::Relaxed),
-                    state.focused.load(std::sync::atomic::Ordering::Relaxed),
-                );
+                // focused; the list replayed after a reconnect (same status as before) is not. The
+                // window's presence and focus are read here, as they are now (this runs on the UI thread)
+                let open = !cx.windows().is_empty();
+                let focused = cx.active_window().is_some();
                 for s in &list {
                     if let Some(kind) = crate::notify::decide(before.get(&s.sid).copied(), s.status, open, focused) {
                         let what = match kind {
