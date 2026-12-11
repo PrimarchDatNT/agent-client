@@ -191,6 +191,9 @@ mod linux {
     }
 
     const PATH: &str = "/io/github/AgentClient";
+    /// the interface the Remote object serves (`#[zbus::interface]` below), whatever the D-Bus name of the
+    /// target that owns it
+    const IFACE: &str = "io.github.AgentClient";
 
     struct Remote;
 
@@ -246,7 +249,9 @@ mod linux {
         std::thread::spawn(move || {
             let r = (|| -> zbus::Result<()> {
                 let c = zbus::blocking::Connection::session()?;
-                c.call_method(Some(name.as_str()), PATH, Some(name.as_str()), "Show", &())?;
+                // the interface the object serves, never the name of its target: with ssh the name is
+                // `io.github.AgentClient.h…` and passing it as the interface got UnknownInterface
+                c.call_method(Some(name.as_str()), PATH, Some(IFACE), "Show", &())?;
                 Ok(())
             })();
             if let Err(e) = &r {
