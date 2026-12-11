@@ -87,6 +87,7 @@ pub use other::{can_hide, first_instance, release_name, retake_name, start};
 mod linux {
     use super::{Ask, ask};
     use ksni::blocking::TrayMethods as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     struct Icon;
@@ -133,11 +134,23 @@ mod linux {
             ]
         }
 
-        /// the tray went away (the panel restarts): keep the item, it registers again when one is back
+        /// the tray went away (the panel restarts): keep the item, it registers again when one is back;
+        /// meanwhile the app can't hide its window behind the tray
         fn watcher_offline(&self, _reason: ksni::OfflineReason) -> bool {
+            HOST.store(false, Ordering::Relaxed);
             true
         }
+
+        /// a StatusNotifierHost is registered: the tray shows icons, so closing the window may keep the
+        /// app running
+        fn watcher_online(&self) {
+            HOST.store(true, Ordering::Relaxed);
+        }
     }
+
+    /// Whether a tray shows icons: read once when the icon starts (`start`), then kept by the watcher's
+    /// callbacks. `can_hide` reads only this, because it runs on the UI thread.
+    static HOST: AtomicBool = AtomicBool::new(false);
 
     /// The app icon at the sizes trays draw, ARGB32 in network order.
     fn pixmaps() -> Vec<ksni::Icon> {
@@ -158,42 +171,44 @@ mod linux {
 
     static HANDLE: OnceLock<ksni::blocking::Handle<Icon>> = OnceLock::new();
 
-    /// The tray icon, from now on (registers with the panel's tray whenever there is one).
+    /// The tray icon, from now on (registers with the panel's tray whenever there is one). On its own
+    /// thread: spawning the item does blocking D-Bus, never on the UI thread.
     pub fn start() {
-        for _ in 0..20 {
-            match Icon.assume_sni_available(true).spawn() {
-                Ok(h) => {
-                    let _ = HANDLE.set(h);
-                    return;
-                }
-                Err(e) => {
-                    eprintln!("agent-client: tray icon: {e}");
-                    std::thread::sleep(Duration::from_millis(100));
+        std::thread::spawn(|| {
+            for _ in 0..20 {
+                match Icon.assume_sni_available(true).spawn() {
+                    Ok(h) => {
+                        // ksni calls watcher_online only after a watcher_offline, never at start: the tray
+                        // that is there now is read once, here, off the UI thread
+                        HOST.store(host_registered(), Ordering::Relaxed);
+                        let _ = HANDLE.set(h);
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("agent-client: tray icon: {e}");
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
                 }
             }
-        }
+        });
     }
 
-    /// Closing the window may only keep the app running while a tray shows icons: the icon is the way back.
-    pub fn can_hide() -> bool {
-        if HANDLE.get().is_none_or(|h| h.is_closed()) {
-            return false;
-        }
-        let host = || -> zbus::Result<bool> {
-            let c = session()?;
-            let p = zbus::blocking::Proxy::new(c, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher")?;
+    /// Whether a tray that shows icons (a StatusNotifierHost) is registered: one blocking D-Bus read, made
+    /// on the tray's own thread.
+    fn host_registered() -> bool {
+        let read = || -> zbus::Result<bool> {
+            let c = zbus::blocking::Connection::session()?;
+            let p = zbus::blocking::Proxy::new(&c, "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher")?;
             p.get_property::<bool>("IsStatusNotifierHostRegistered")
         };
-        host().unwrap_or(false)
+        read().unwrap_or(false)
     }
 
-    fn session() -> zbus::Result<&'static zbus::blocking::Connection> {
-        static CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
-        if let Some(c) = CONN.get() {
-            return Ok(c);
-        }
-        let c = zbus::blocking::Connection::session()?;
-        Ok(CONN.get_or_init(|| c))
+    /// Closing the window may only keep the app running while a tray shows icons: the icon is the way
+    /// back. The answer is `HOST` (read at start, then kept by the watcher's callbacks), never a D-Bus
+    /// call — this runs in the window-closed handler on the UI thread, where a hanging watcher would stall it.
+    pub fn can_hide() -> bool {
+        HANDLE.get().is_some_and(|h| !h.is_closed()) && HOST.load(Ordering::Relaxed)
     }
 
     const PATH: &str = "/io/github/AgentClient";
