@@ -22,6 +22,7 @@ mod api;
 mod daemon;
 mod hub;
 mod icons;
+mod notify;
 mod proto;
 #[cfg(feature = "shot")]
 mod shot;
@@ -141,14 +142,30 @@ fn gui(a: Args) {
         // with a tray, closing the window ends only the window (the tray icon brings it back); without
         // one, the app quits as before
         cx.on_window_closed(|cx, _| {
+            notify::window_state().open.store(false, std::sync::atomic::Ordering::Relaxed);
             if !tray::can_hide() {
                 cx.quit();
             }
         })
         .detach();
-        // what the tray asks of the app, while the window is open or closed
+        // what the tray and the notifications ask of the app, while the window is open or closed
         cx.spawn(async move |cx| {
             loop {
+                // the window's OS focus, for the notification rule (notify when closed or not focused)
+                let focused = cx.update(|cx| match cx.active_window() {
+                    Some(w) => w.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false),
+                    None => false,
+                });
+                notify::window_state().focused.store(focused, std::sync::atomic::Ordering::Relaxed);
+                if let Some(sid) = notify::take_clicked() {
+                    cx.update(|cx| {
+                        if cx.active_window().is_none() {
+                            open_window(hub.clone(), cx);
+                        }
+                        hub.update(cx, |h, cx| h.select(&sid, cx));
+                        cx.activate(true);
+                    });
+                }
                 match tray::wait(std::time::Duration::from_millis(250)) {
                     Some(tray::Ask::Show) => {
                         cx.update(|cx| {
@@ -195,6 +212,7 @@ fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
         cx.new(|cx| Root::new(hub.clone(), window, cx))
     })
     .detach_and_log_err(cx);
+    notify::window_state().open.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// One prompt without a window: every event printed as it arrives.

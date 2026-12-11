@@ -259,6 +259,7 @@ impl Hub {
             }
             Incoming::Msg(FromService::Hello { version, .. }) => self.service_version = version,
             Incoming::Msg(FromService::Sessions { mut list }) => {
+                let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
                 if !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
@@ -271,6 +272,22 @@ impl Hub {
                 self.listed = true;
                 for s in &list {
                     self.list_folder(&s.cwd, cx);
+                }
+                // a status that changed now is worth a notification when the window is closed or not
+                // focused; the list replayed after a reconnect (same status as before) is not
+                let state = crate::notify::window_state();
+                let (open, focused) = (
+                    state.open.load(std::sync::atomic::Ordering::Relaxed),
+                    state.focused.load(std::sync::atomic::Ordering::Relaxed),
+                );
+                for s in &list {
+                    if let Some(kind) = crate::notify::decide(before.get(&s.sid).copied(), s.status, open, focused) {
+                        let what = match kind {
+                            crate::notify::Kind::Waiting => format!("{} waits for an answer", crate::notify::describe(s)),
+                            crate::notify::Kind::TurnEnded => format!("{}: the turn ended", crate::notify::describe(s)),
+                        };
+                        crate::notify::send(s.sid.clone(), what);
+                    }
                 }
                 self.sessions = list;
             }
