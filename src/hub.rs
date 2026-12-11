@@ -158,10 +158,19 @@ impl Hub {
     /// The new build in place of this window: the sessions stay in the service, so nothing is lost.
     pub fn restart(&self, cx: &mut gpui::App) {
         let Some(exe) = &self.exe else { return };
+        // the D-Bus name goes first: a new build that finds the name still held would ask to show and
+        // leave, and this one is about to quit — the app would be gone
+        let name = crate::tray::release_name();
         let started = Command::new(exe).args(std::env::args().skip(1)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         match started {
             Ok(_) => cx.quit(),
-            Err(e) => eprintln!("agent-client: restart: {e}"),
+            Err(e) => {
+                eprintln!("agent-client: restart: {e}");
+                // the start failed: the name comes back, a later start must still find this app
+                if let Some(name) = name {
+                    crate::tray::retake_name(&name);
+                }
+            }
         }
     }
 

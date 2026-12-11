@@ -62,7 +62,7 @@ fn fnv1a(s: &str) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{can_hide, first_instance, start};
+pub use linux::{can_hide, first_instance, release_name, retake_name, start};
 
 #[cfg(not(target_os = "linux"))]
 mod other {
@@ -73,15 +73,21 @@ mod other {
     pub fn first_instance(_name: &str) -> bool {
         true
     }
+    pub fn release_name() -> Option<String> {
+        None
+    }
+    pub fn retake_name(_name: &str) -> bool {
+        false
+    }
 }
 #[cfg(not(target_os = "linux"))]
-pub use other::{can_hide, first_instance, start};
+pub use other::{can_hide, first_instance, release_name, retake_name, start};
 
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{Ask, ask};
     use ksni::blocking::TrayMethods as _;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Duration;
     struct Icon;
 
@@ -205,11 +211,14 @@ mod linux {
         }
     }
 
+    /// The connection that holds the app's D-Bus name and serves the Show method, and the name it holds.
+    static CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
+    static HELD: Mutex<Option<String>> = Mutex::new(None);
+
     /// Takes the app's D-Bus name (one per target, see `dbus_name`). False when another app has it: it was
     /// asked to show its window, and this one should leave. Without a session bus there's no telling: true.
     pub fn first_instance(name: &str) -> bool {
         use zbus::fdo::{RequestNameFlags, RequestNameReply};
-        static CONN: OnceLock<zbus::blocking::Connection> = OnceLock::new();
         // the object first, then the name: a Show sent right after can't be lost
         let conn = match zbus::blocking::connection::Builder::session().and_then(|b| b.serve_at(PATH, Remote)).and_then(|b| b.build()) {
             Ok(c) => CONN.get_or_init(|| c),
@@ -220,7 +229,10 @@ mod linux {
         };
         for _ in 0..40 {
             let taken = match conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
-                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => return true,
+                Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
+                    *HELD.lock().unwrap_or_else(|e| e.into_inner()) = Some(name.to_string());
+                    return true;
+                }
                 Ok(_) | Err(zbus::Error::NameTaken) => true,
                 Err(e) => {
                     eprintln!("agent-client: D-Bus name {name}: {e}; not checking for another window");
@@ -239,6 +251,25 @@ mod linux {
         // held all along by something that doesn't answer: rather no window than the same sessions twice
         eprintln!("agent-client: {name} is held by another process that doesn't answer; leaving");
         false
+    }
+
+    /// The D-Bus name goes before a new process starts: a restart in place spawns the new build while this
+    /// one still answers, and a new build that finds the name held asks to show and leaves — the app would
+    /// be gone with the old one. The name is returned, so a failed start can take it back.
+    pub fn release_name() -> Option<String> {
+        let name = HELD.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let _ = CONN.get().and_then(|c| c.release_name(name.as_str()).ok());
+        Some(name)
+    }
+
+    /// Takes the name again (after a failed restart).
+    pub fn retake_name(name: &str) -> bool {
+        use zbus::fdo::{RequestNameFlags, RequestNameReply};
+        let Some(conn) = CONN.get() else { return false };
+        match conn.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
+            Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => true,
+            Ok(_) | Err(_) => false,
+        }
     }
 
     /// Asks the app holding the name to show itself: Some(true) done, Some(false) nobody answers to the name,
