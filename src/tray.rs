@@ -7,7 +7,6 @@
 
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 /// What the tray asks of the app.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -35,9 +34,9 @@ pub fn ask(a: Ask) {
     let _ = asks().tx.lock().unwrap_or_else(|e| e.into_inner()).send(a);
 }
 
-/// The next ask, waiting at most `d` (the window may be open or closed).
-pub fn wait(d: Duration) -> Option<Ask> {
-    asks().rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(d).ok()
+/// The next ask, if one came. Never blocks: the app polls it on its UI thread (`main.rs`).
+pub fn next() -> Option<Ask> {
+    asks().rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv().ok()
 }
 
 /// One D-Bus name per target — local is one, each ssh host is one — as D-Bus spells the last element: the
@@ -45,7 +44,8 @@ pub fn wait(d: Duration) -> Option<Ask> {
 pub fn dbus_name(target: &crate::hub::Target) -> String {
     match target {
         crate::hub::Target::Local => "io.github.AgentClient".to_string(),
-        crate::hub::Target::Remote(prefix) => format!("io.github.AgentClient.{}", fnv1a(&prefix.join(" "))),
+        // an element of a well-known name may not start with a digit: the bus refuses "…AgentClient.123"
+        crate::hub::Target::Remote(prefix) => format!("io.github.AgentClient.h{:016x}", fnv1a(&prefix.join(" "))),
     }
 }
 
@@ -279,7 +279,9 @@ mod tests {
     fn remote_name_is_a_valid_dbus_element() {
         let n = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "-p".into(), "22".into(), "host".into()]));
         let last = n.rsplit('.').next().unwrap();
-        assert!(!last.is_empty());
-        assert!(last.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(last.starts_with(|c: char| c.is_ascii_alphabetic()), "{n}: an element may not start with a digit");
+        assert!(last.chars().all(|c| c.is_ascii_alphanumeric()));
+        #[cfg(target_os = "linux")]
+        assert!(zbus::names::WellKnownName::try_from(n.as_str()).is_ok(), "{n}");
     }
 }

@@ -138,6 +138,9 @@ fn gui(a: Args) {
         dock_icon();
         gpui_component::init(cx);
         style::init(cx);
+        // gpui's default on Linux quits once the last window closes, before the handler below can keep the app
+        // in the tray: quitting is that handler's call (or the tray menu's)
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
         // the hub outlives its window: closed to the tray, the window goes, the hub (its state and the
         // service connection) goes on, and a new window is made around it
         let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
@@ -152,7 +155,9 @@ fn gui(a: Args) {
             }
         })
         .detach();
-        // what the tray and the notifications ask of the app, while the window is open or closed
+        // what the tray and the notifications ask of the app, while the window is open or closed. This runs on
+        // the UI thread: it awaits a timer between checks, never a blocking wait, or the event loop never gets
+        // the thread back and no window is drawn
         cx.spawn(async move |cx| {
             loop {
                 // the window's OS focus, for the notification rule (notify when closed or not focused)
@@ -163,33 +168,37 @@ fn gui(a: Args) {
                 notify::window_state().focused.store(focused, std::sync::atomic::Ordering::Relaxed);
                 if let Some(sid) = notify::take_clicked() {
                     cx.update(|cx| {
-                        if cx.active_window().is_none() {
-                            open_window(hub.clone(), cx);
-                        }
+                        show_window(&hub, cx);
                         hub.update(cx, |h, cx| h.select(&sid, cx));
-                        cx.activate(true);
                     });
                 }
-                match tray::wait(std::time::Duration::from_millis(250)) {
-                    Some(tray::Ask::Show) => {
-                        cx.update(|cx| {
-                            if cx.active_window().is_none() {
-                                open_window(hub.clone(), cx);
-                                cx.activate(true);
-                            }
-                        });
+                while let Some(ask) = tray::next() {
+                    match ask {
+                        tray::Ask::Show => cx.update(|cx| show_window(&hub, cx)),
+                        tray::Ask::Quit => {
+                            cx.update(|cx| cx.quit());
+                            return;
+                        }
                     }
-                    Some(tray::Ask::Quit) => {
-                        cx.update(|cx| cx.quit());
-                        break;
-                    }
-                    None => {}
                 }
+                cx.background_executor().timer(std::time::Duration::from_millis(250)).await;
             }
         })
         .detach();
         cx.activate(true);
     });
+}
+
+/// The window brought to the front, or made anew when it was closed to the tray. An open window that only
+/// lacks the focus is not "no window": `active_window()` is None then, and asking it made a second window.
+fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) {
+    match cx.windows().into_iter().next() {
+        Some(w) => {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+        }
+        None => open_window(hub.clone(), cx),
+    }
+    cx.activate(true);
 }
 
 /// The chat window around the hub (new each time it is closed to the tray and shown again).
