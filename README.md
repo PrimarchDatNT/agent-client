@@ -89,6 +89,11 @@ To install it as an app:
   binary. The app opens a window on the local Hermes in your home folder (`AGENT=...` for another command). It goes
   through a login shell for your PATH, since Finder starts apps with launchd's.
 - Linux: copy the binary to `~/.local/bin/agent-client`, then run `scripts/install-linux.sh` (below).
+- CachyOS, Arch, Manjaro, from nothing: `scripts/install-cachyos.sh` installs the packages (pacman), Hermes Agent
+  (its official installer), the DeepSeek model with its key in `~/.hermes/.env` (asked for), the api-trace plugin,
+  and agent-client built from source with its icon and app menu entry. Without a checkout:
+  `curl -fsSL https://raw.githubusercontent.com/PrimarchDatNT/agent-client/master/scripts/install-cachyos.sh | bash`.
+  `--help` lists the steps it can skip; `--bin FILE` installs a binary built elsewhere instead of building.
 
 ### The icon
 
@@ -206,6 +211,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/app-icon.py`, `assets/` | the app icon: how it is made, the PNGs |
 | `scripts/install-macos.sh` | Agent Client.app, on macOS |
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
+| `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
 
 ## License
 
