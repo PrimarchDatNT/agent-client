@@ -193,9 +193,26 @@ fn gui(a: Args) {
 /// lacks the focus is not "no window": `active_window()` is None then, and asking it made a second window.
 /// The task of making the window, when there is one: await it to be sure it exists.
 fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> Option<gpui::Task<anyhow::Result<gpui::WindowHandle<gpui_component::Root>>>> {
+    use gpui::prelude::*;
     let task = match cx.windows().into_iter().next() {
         Some(w) => {
             let _ = w.update(cx, |_, window, _| window.activate_window());
+            // tre only grants activation for a bar click (or a token it issued): a notification click or
+            // a second start may leave the window behind. When it is still not active a moment later,
+            // close it and make a new one — the new window comes to the front on its own.
+            let hub = hub.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let active = cx.update(|cx| w.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false));
+                // without a tray, closing the window quits the app (`on_window_closed`): leave it behind then
+                if !active && tray::can_hide() {
+                    cx.update(|cx| {
+                        let _ = w.update(cx, |_, window, _| window.remove_window());
+                        open_window(hub, cx).detach_and_log_err(cx);
+                    });
+                }
+            })
+            .detach();
             None
         }
         None => Some(open_window(hub.clone(), cx)),
