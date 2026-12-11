@@ -7,7 +7,7 @@
 #   ... | bash -s -- --no-packages                        # options through curl
 #
 # Steps, each one skippable:
-#   1. packages (sudo pacman -S --needed): build tools, Rust (unless rustup or cargo is there), the libraries GPUI
+#   1. packages (sudo pacman -S --needed): build tools, rustup (unless rustup or cargo is there), the libraries GPUI
 #      uses, Mesa and Vulkan, RobotoMono Nerd Font, Papirus icons, librsvg (for the icon)
 #   2. Hermes Agent with its official installer: ~/.hermes, its commands in ~/.local/bin, hermes-acp included.
 #      Left alone when `hermes` is installed already (--update-hermes runs `hermes update` then)
@@ -17,7 +17,8 @@
 #   4. the api-trace plugin (hermes-plugin/api-trace) in ~/.hermes/plugins, enabled: the client's "API calls"
 #      and Trajectory tabs
 #   5. agent-client built from source (or --bin FILE) into ~/.local/bin/agent-client, then
-#      scripts/install-linux.sh: the icon and the desktop entry
+#      scripts/install-linux.sh: the icon and the desktop entry. It needs Rust 1.100 or newer: rustup's is
+#      updated to the latest stable when older, and Arch's rust package, when older, is replaced by rustup
 #
 # Options:
 #   --no-packages    skip step 1 (no sudo)
@@ -37,6 +38,7 @@ set -euo pipefail
 REPO_URL=https://github.com/PrimarchDatNT/agent-client.git
 HERMES_INSTALLER=https://hermes-agent.nousresearch.com/install.sh
 MODEL=deepseek-v4-pro PROVIDER=deepseek BASE_URL=https://api.deepseek.com/v1
+MIN_RUST=1.100.0  # gpui-pre uses std::mem::DropGuard, stable since 1.100 (Cargo.toml's rust-version)
 
 packages=1 hermes=1 update_hermes=0 model=1 deepseek=0 browser=0 client=1 bin="" jobs="" src=""
 while [ $# -gt 0 ]; do
@@ -60,6 +62,33 @@ done
 say() { printf '\n\033[1;32m==>\033[0m %s\n' "$*"; }
 note() { printf '    %s\n' "$*"; }
 die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
+rust_version() { rustc --version 2>/dev/null | awk '{print $2}'; }
+rust_new_enough() {
+    local v; v=$(rust_version)
+    [ -n "$v" ] && [ "$(printf '%s\n%s\n' "$MIN_RUST" "$v" | sort -V | head -1)" = "$MIN_RUST" ]
+}
+# A Rust that builds agent-client: rustup's stable, updated when older than MIN_RUST; Arch's rust package, when
+# older, replaced by rustup (which provides rust and cargo, so packages that need them stay satisfied)
+ensure_rust() {
+    rust_new_enough && return 0
+    local have; have=$(rust_version); have=${have:-none}
+    if command -v rustup >/dev/null; then
+        say "Rust $have is older than $MIN_RUST: rustup update stable"
+        rustup update stable
+        rustup default stable
+    elif command -v cargo >/dev/null; then
+        [ "$packages" = 1 ] || die "Rust $have is older than $MIN_RUST, which agent-client needs: replace it with rustup (sudo pacman -S rustup; rustup default stable), or run without --no-packages"
+        say "Rust $have (pacman's rust) is older than $MIN_RUST: replacing it with rustup"
+        # --ask=4 answers yes to removing the conflicting rust package
+        sudo pacman -S --needed --noconfirm --ask=4 rustup
+        hash -r
+        rustup default stable
+    else
+        die "no Rust: install rustup (sudo pacman -S rustup; rustup default stable), or run without --no-packages"
+    fi
+    hash -r
+    rust_new_enough || die "Rust $(rust_version) is still older than $MIN_RUST (check which rustc comes first on PATH: $(command -v rustc))"
+}
 
 [ "$(id -u)" -ne 0 ] || die "run this as your own user, not root (it asks sudo for pacman only)"
 command -v pacman >/dev/null || die "pacman not found: this script is for CachyOS, Arch or Manjaro"
@@ -83,9 +112,9 @@ if [ "$packages" = 1 ]; then
     say "Packages (sudo pacman)"
     pkgs=(base-devel git curl pkgconf libxcb libxkbcommon libxkbcommon-x11 wayland libglvnd mesa vulkan-icd-loader
           fontconfig freetype2 ttf-roboto-mono-nerd noto-fonts papirus-icon-theme librsvg desktop-file-utils)
-    # Arch's rust conflicts with rustup: take it only when neither gives a cargo
+    # rustup rather than Arch's rust: it gets the latest stable, which agent-client may need before the distro has it
     if [ "$client" = 1 ] && [ -z "$bin" ] && ! command -v cargo >/dev/null && ! command -v rustup >/dev/null; then
-        pkgs+=(rust)
+        pkgs+=(rustup)
     fi
     # no -Syu here: upgrading the whole system is yours to choose. On a stale package database pacman can't
     # fetch old versions and stops: then upgrade first.
@@ -167,16 +196,13 @@ fi
 # ---- 5. agent-client
 if [ "$client" = 1 ]; then
     if [ -z "$bin" ]; then
-        command -v cargo >/dev/null || { command -v rustup >/dev/null && rustup default stable; }
-        command -v cargo >/dev/null || die "no cargo: install rust (or rustup), or run without --no-packages"
-        ver=$(rustc --version | awk '{print $2}')
-        [ "$(printf '1.88.0\n%s\n' "$ver" | sort -V | head -1)" = 1.88.0 ] || die "Rust $ver is too old, 1.88 or newer is needed"
+        ensure_rust
         if [ -z "$jobs" ]; then
             mem_gb=$(awk '/^MemTotal:/ {print int($2 / 1048576)}' /proc/meminfo)
             jobs=$(( mem_gb / 2 )); [ "$jobs" -ge 1 ] || jobs=1
             [ "$jobs" -le "$(nproc)" ] || jobs=$(nproc)
         fi
-        say "Building agent-client (cargo, $jobs jobs; the first build takes a while)"
+        say "Building agent-client (Rust $(rust_version), $jobs jobs; the first build takes a while)"
         ( cd "$repo" && nice -n 10 cargo build --release --locked -j "$jobs" )
         bin="$repo/target/release/agent-client"
     fi

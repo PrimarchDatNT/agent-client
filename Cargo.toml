@@ -2,6 +2,8 @@
 name = "agent-client"
 version = "0.1.0"
 edition = "2024"
+# gpui-pre uses std::mem::DropGuard, stable since Rust 1.100
+rust-version = "1.100"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/PrimarchDatNT/agent-client"
 description = "A small native chat client for ACP agents (Hermes first), with the raw protocol traffic beside the chat"

@@ -72,7 +72,7 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
 
 ## Build
 
-A recent stable Rust (1.88 or newer), then:
+A recent stable Rust (1.100 or newer: gpui-pre uses `std::mem::DropGuard`), then:
 
 ```sh
 cargo build --release
