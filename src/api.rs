@@ -47,6 +47,17 @@ pub enum Item {
     Call(Call),
 }
 
+/// One row of the API tree as it is drawn: the item's index, and for a turn row its number
+/// counting from the session's first turn.
+pub struct Row {
+    pub index: usize,
+    pub turn: Option<usize>,
+    pub last: bool,
+}
+
+/// A turn's block in the tree: its header (index and number), then the calls under it.
+type Block = (Option<(usize, usize)>, Vec<usize>);
+
 #[derive(Default)]
 pub struct ApiTrace {
     pub items: Vec<Item>,
@@ -118,6 +129,73 @@ impl ApiTrace {
 
     pub fn calls(&self) -> usize {
         self.items.iter().filter(|i| matches!(i, Item::Call(_))).count()
+    }
+
+    /// The tree's rows, newest turn first, each turn's calls under it in the order they were
+    /// made; `more` earlier calls (beyond the newest turn's) are shown too. A turn's header is a
+    /// row when the newest turn it is, when one of its calls shows, or when every call from it on
+    /// is shown (a turn the model was never called in). The calls left hidden come second, for
+    /// the "N earlier calls" row (a click reveals 10 more).
+    pub fn rows(&self, more: usize) -> (Vec<Row>, usize) {
+        let n = self.items.len();
+        if n == 0 {
+            return (vec![], 0);
+        }
+        // the calls shown: everything of the newest turn, then the newest `more` earlier ones
+        let newest = self.items.iter().rposition(|i| matches!(i, Item::Turn(_))).unwrap_or(0);
+        let mut shown = vec![false; n];
+        let mut left = more;
+        for i in (0..n).rev() {
+            if let Item::Call(_) = &self.items[i]
+                && (i >= newest || left > 0)
+            {
+                shown[i] = true;
+                if i < newest {
+                    left -= 1;
+                }
+            }
+        }
+        // calls at or after each index, shown or in all: a turn is "passed by" when they match
+        let mut calls_at = vec![0usize; n + 1];
+        let mut shown_at = vec![0usize; n + 1];
+        for i in 0..n {
+            let call = matches!(&self.items[i], Item::Call(_));
+            calls_at[i + 1] = calls_at[i] + call as usize;
+            shown_at[i + 1] = shown_at[i] + (call && shown[i]) as usize;
+        }
+        // a turn's block: its header (index and number), then the calls under it; one headerless
+        // block for the calls that came before the first turn
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut turn_no = 0usize;
+        for (i, item) in self.items.iter().enumerate() {
+            match item {
+                Item::Turn(_) => {
+                    turn_no += 1;
+                    blocks.push((Some((i, turn_no)), vec![]));
+                }
+                Item::Call(_) => {
+                    if blocks.is_empty() {
+                        blocks.push((None, vec![]));
+                    }
+                    blocks.last_mut().unwrap().1.push(i);
+                }
+            }
+        }
+        let mut rows = vec![];
+        for (head, calls) in blocks.iter().rev() {
+            if let Some((h, no)) = head {
+                let any = calls.iter().any(|&c| shown[c]);
+                let passed = calls_at[n] - calls_at[*h] == shown_at[n] - shown_at[*h];
+                if any || passed {
+                    rows.push(Row { index: *h, turn: Some(*no), last: false });
+                }
+            }
+            rows.extend(calls.iter().filter(|&&c| shown[c]).map(|&c| Row { index: c, turn: None, last: false }));
+        }
+        if let Some(row) = rows.last_mut() {
+            row.last = true;
+        }
+        (rows, calls_at[n] - shown_at[n])
     }
 }
 
@@ -582,5 +660,72 @@ mod tests {
         let Item::Call(c2) = &t.items[1] else { panic!() };
         assert_eq!(t.sections(c2)[1].title, "terminal result");
         assert_eq!(t.summary(c2).state, CallState::Waiting);
+    }
+
+    #[test]
+    fn the_tree_lists_the_newest_turn_first_and_reveals_earlier_calls() {
+        let mut t = ApiTrace::default();
+        for l in [
+            r#"{"ev":"turn_start","req":"","user":"first"}"#,
+            r#"{"ev":"api_req","req":"a:1","n":1,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"api_req","req":"a:2","n":2,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"turn_end","req":"","answer":"one"}"#,
+            r#"{"ev":"turn_start","req":"","user":"second"}"#,
+            r#"{"ev":"api_req","req":"a:3","n":3,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"api_req","req":"a:4","n":4,"model":"m","base":0,"new":[]}"#,
+        ] {
+            t.apply(l);
+        }
+        // the newest turn first, its calls in the order made; the first turn's calls behind "earlier"
+        let (rows, hidden) = t.rows(0);
+        let shown: Vec<(usize, Option<usize>)> = rows.iter().map(|r| (r.index, r.turn)).collect();
+        assert_eq!(shown, [(3, Some(2)), (4, None), (5, None)]);
+        assert_eq!(hidden, 2);
+        assert!(rows.last().unwrap().last && rows.iter().filter(|r| r.last).count() == 1);
+        // a click reveals 10 earlier calls: the first turn comes back whole, numbered 1
+        let (rows, hidden) = t.rows(10);
+        let shown: Vec<(usize, Option<usize>)> = rows.iter().map(|r| (r.index, r.turn)).collect();
+        assert_eq!(shown, [(3, Some(2)), (4, None), (5, None), (0, Some(1)), (1, None), (2, None)]);
+        assert_eq!(hidden, 0);
+        assert!(rows.last().unwrap().last);
+    }
+
+    #[test]
+    fn a_turn_the_model_never_ran_in_keeps_its_header_when_nothing_is_hidden() {
+        let mut t = ApiTrace::default();
+        for l in [
+            r#"{"ev":"turn_start","req":"","user":"no calls"}"#,
+            r#"{"ev":"turn_end","req":"","answer":"none"}"#,
+            r#"{"ev":"turn_start","req":"","user":"with a call"}"#,
+            r#"{"ev":"api_req","req":"a:1","n":1,"model":"m","base":0,"new":[]}"#,
+        ] {
+            t.apply(l);
+        }
+        // the newest turn's only call shows, so nothing is hidden and the bare turn keeps its header
+        let (rows, hidden) = t.rows(0);
+        assert_eq!(hidden, 0);
+        let shown: Vec<(usize, Option<usize>)> = rows.iter().map(|r| (r.index, r.turn)).collect();
+        assert_eq!(shown, [(1, Some(2)), (2, None), (0, Some(1))]);
+    }
+
+    #[test]
+    fn a_partly_revealed_turn_shows_its_header_and_the_newest_of_its_calls() {
+        let mut t = ApiTrace::default();
+        for l in [
+            r#"{"ev":"turn_start","req":"","user":"many"}"#,
+            r#"{"ev":"api_req","req":"a:1","n":1,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"api_req","req":"a:2","n":2,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"api_req","req":"a:3","n":3,"model":"m","base":0,"new":[]}"#,
+            r#"{"ev":"turn_end","req":"","answer":"three"}"#,
+            r#"{"ev":"turn_start","req":"","user":"newer"}"#,
+            r#"{"ev":"api_req","req":"a:4","n":4,"model":"m","base":0,"new":[]}"#,
+        ] {
+            t.apply(l);
+        }
+        // one older call beyond the newest turn, the newest of the first turn's three
+        let (rows, hidden) = t.rows(1);
+        let shown: Vec<(usize, Option<usize>)> = rows.iter().map(|r| (r.index, r.turn)).collect();
+        assert_eq!(shown, [(4, Some(2)), (5, None), (0, Some(1)), (3, None)]);
+        assert_eq!(hidden, 2);
     }
 }
