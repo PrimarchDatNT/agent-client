@@ -91,6 +91,8 @@ pub struct ChatView {
     /// token use of the last finished turn, from the prompt's result
     turn: Option<String>,
     api: ApiTrace,
+    /// how many earlier calls beyond the newest turn the tree lists ("N earlier calls" reveals 10 more)
+    api_more: usize,
     /// sections of an inspected record shown whole: (record, tab, section)
     api_full: HashSet<(At, usize, usize)>,
     inspect: Inspect,
@@ -207,6 +209,7 @@ impl ChatView {
             trace_list,
             turn,
             api,
+            api_more: 0,
             api_full: HashSet::new(),
             inspect: Inspect::None,
             tab: 0,
@@ -451,6 +454,7 @@ impl ChatView {
     /// (`SHOT_ACP=1`: the traffic instead, `SHOT_PLAIN=1`: no inspector).
     #[cfg(feature = "shot")]
     pub fn expand_for_shot(&mut self) {
+        self.api_more = usize::MAX;
         if self.state == State::Starting {
             self.state = State::Ready;
         }
@@ -700,17 +704,23 @@ impl ChatView {
                         .child("None yet. Each request Hermes sends to the model shows up here as it goes (the api-trace plugin on the Hermes host records them)."),
                 );
             }
-            let n = self.api.items.len();
-            let mut turn_no = 0;
-            for (ix, item) in self.api.items.iter().enumerate() {
-                let last = ix + 1 == n;
-                col = col.child(match item {
-                    Item::Turn(t) => {
-                        turn_no += 1;
-                        turn_row(turn_no, &t.user, last)
-                    }
-                    Item::Call(call) => self.call_row(ix, self.api.summary(call), last, cx),
+            // newest turn first, its calls in the order they were made; "N earlier calls" reveals 10 more
+            let (rows, hidden) = self.api.rows(self.api_more);
+            for row in &rows {
+                col = col.child(match &self.api.items[row.index] {
+                    Item::Turn(t) => turn_row(row.turn.unwrap_or(0), &t.user, row.last),
+                    Item::Call(call) => self.call_row(row.index, self.api.summary(call), row.last, cx),
                 });
+            }
+            if hidden > 0 {
+                col = col.child(
+                    tree_row("api-more", 26., false, true)
+                        .child(div().text_size(px(12.)).text_color(c(FG_MUTED)).child(format!("{hidden} earlier calls")))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.api_more += 10;
+                            cx.notify();
+                        })),
+                );
             }
         }
         col = col.child(divider()).child(section_header("tree-acp", "PROTOCOL".into(), None, Some(self.folded[1])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
