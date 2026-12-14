@@ -1,0 +1,140 @@
+# Plan: many agents, many machines, one interface
+
+Status: plan, nothing built. Written 2026-12-14 with the user. "Open" items are still the user's to decide.
+
+## The idea
+
+Every machine runs the same service, the node (`agent-client daemon`). Under it, one adapter per kind of agent
+(Claude Code, Hermes, OpenClaw), each an ACP agent the node runs as its child over stdio. Over it, one interface:
+the protocol of `src/proto.rs`. To a node, another node is one more adapter: it shows the other node's sessions
+through the same interface. The window talks only to the node on its own machine; it knows neither the kind of
+agent nor the machine it runs on.
+
+```
+Machine you sit at (laptop)                     Target machine (tailnet name "hp")
+───────────────────────────                     ─────────────────────────────────────
+window ──socket──► node ──ssh -T hp agent-client attach──► node
+                   (adapter "node")   (over the tailnet)    ├─ ACP/stdio ─► Claude Code (ACP adapter)
+                   ├─ ACP/stdio ─► local agents             ├─ ACP/stdio ─► hermes-acp
+                                                            └─ ACP/stdio ─► openclaw
+```
+
+## Decided
+
+1. **Direction:** the machine you sit at dials out to the machine the agents run on, with
+   `ssh -T HOST agent-client attach` over the tailnet (its MagicDNS name). The target needs sshd and agent-client;
+   nothing else listens there. Its agents, their logins (Claude Code's, `~/.hermes` and the model keys) and the
+   project folders stay on it; the laptop holds none of them.
+2. **ACP never crosses the network.** It runs between the target's node and its agent processes. What crosses is
+   the node protocol: numbered events and attach from a seq, so a dropped link or a sleeping laptop loses nothing
+   and the turn goes on. ACP straight over ssh (`ssh hp hermes-acp`) would end the turn when the link drops (the
+   agent gets SIGHUP), lose the permission requests waiting, and serve one client only.
+3. **The window holds no ssh.** The local node does, and reconnects. One window for every machine: the app per
+   target (one D-Bus name per target, `tray.rs` `dbus_name`) goes.
+4. **The interface up stays this protocol, not ACP.** ACP is one client to one agent, with no attach, catch-up or
+   list of running sessions. The rule stays: messages and fields are only added.
+
+## Open
+
+- **Claude Code in this app:** a structured chat through an ACP adapter (as Zed does), or a real terminal as
+  claude-sessions has it; and whether agent-client replaces claude-sessions or the two stay side by side.
+  Recommendation: the ACP adapter. Every other agent here speaks ACP and the window draws a structured chat;
+  claude-sessions stays the terminal app until this one does what the user opens claude-sessions for.
+- **To check before phase 1:** the Claude Code ACP adapter's current package (Zed's, built on the Claude Agent SDK)
+  and whether it runs on Claude Code's own login or needs an API key (billed per token); OpenClaw's ACP bridge
+  (`openclaw acp`, into its gateway).
+
+## Where the code is
+
+Already there:
+- a node per machine that holds the sessions (`src/daemon.rs`);
+- the numbered event log, attach and catch-up (`src/proto.rs`);
+- a remote node over `ssh … agent-client attach` (`hub.rs:475` `open`, `daemon.rs:101` `attach`);
+- restart in place on a new build.
+
+Missing:
+- **One window is one target** (`hub.rs:25` `Target`). A remote folder is listed over an ssh of its own
+  (`hub.rs:330` `list_folder`).
+- **Hermes code sits in the node:** its settings through `hermes config` (`daemon.rs:482` `agent_settings`, `:500`
+  `hermes_cli`), the API trace follower (`api.rs:447` `follow`, which tails Hermes's `events.jsonl`).
+- **The log is in memory, unbounded:** `Session.log: Vec<Arc<str>>` (`daemon.rs:133`), each event as the line
+  windows get. Measured 2026-12-11: 174 MB and 517,988 events in one node; opening a window replays all of it,
+  ~15 s of CPU. It goes when the node exits.
+- **No machine in the protocol:** a sid is unique within one node only.
+
+## Phases
+
+### 0. The log
+
+First, because a parent node replays each child's log: with several machines the cost multiplies.
+
+- Measure first: the events by kind (`Update` by its update kind, `Trace`, `Api`). Hypothesis: most are
+  streaming chunks and raw `Trace` lines. An extra attach to the running node only reads.
+- Each session's log on disk (append-only JSONL in the node's folder); memory keeps the recent tail.
+- When a turn ends, its chunks fold into whole messages. A window that attaches from the start gets the folded
+  turns, then the events after them. That is a new message (for example `Snapshot { sid, upto, turns }`), sent
+  only to windows whose Hello says a version that knows it; older windows get the raw log as today. Seqs stay as
+  they are.
+- `Trace` lines (the traffic panel): kept on disk, and sent only when that panel opens, if they turn out to be
+  most of the log.
+- Done when: a window opens on the longest session in under 1 s (now ~15 s of CPU); the node's memory is
+  measured before and after; a node restarted keeps its session list and their history (continuing one opens
+  the agent's session again with `session/load`).
+
+### 1. Adapters
+
+- One driver per kind of agent, in a module of its own: its command and its extras.
+  - Hermes: the settings and the API trace (moved out of `daemon.rs` and `api.rs`).
+  - Claude Code: its past sessions from the adapter's `session/list`. If that falls short, from the transcripts
+    in `~/.claude/projects`, which claude-sessions' `cs` crate already reads, sub-tasks included.
+  - OpenClaw: nothing more at first.
+- The node lists the agents it can run: a config file in its config folder, with defaults found on PATH.
+  `Hello` and `SessionInfo` carry what each agent has (API trace, settings, past sessions), so the window shows
+  only what applies.
+- `+` picks machine, agent and folder (folder suggestions as claude-sessions' new-session field has them).
+- Done when: for each of the three agents on this machine, all of these work: prompt; permission allowed and
+  denied; cancel mid-turn; window closed mid-turn and opened again (catch-up); opening from History; closing the
+  session. No Hermes-specific code is left outside the Hermes driver.
+
+### 2. Nodes
+
+- Protocol: the machine on `SessionInfo` and on event lines (or sids written `node/sid`); `Hello` says the
+  node's name.
+- A node's config lists the machines it connects to, each as a command prefix (`ssh -T hp` by default). Each is
+  an adapter: it runs `PREFIX agent-client attach`, connects again every 2 s, attaches from its last seq, and
+  passes the sessions on under that machine's name. A prefix such as `env AGENT_CLIENT_DIR=/tmp/x` gives a
+  second node on the same machine, for tests.
+- Window: one connection, to the local node. The tree groups sessions by machine, each machine reachable or not.
+  Folder listing and icons go through the node.
+- Command line: `agent-client [--host HOST] [--agent NAME] [--cwd DIR]`, the old `-- ssh -T HOST hermes-acp`
+  still accepted (it reads as ACP over ssh, which it isn't).
+- One app: the D-Bus name and window per target go.
+- Done when: with two nodes on one machine, the child's session keeps running while its link is cut for a
+  minute, and after reconnecting the window has every event once, in order (added to the smoke test). Then once
+  with a real machine on the tailnet.
+
+### 3. As good as claude-sessions
+
+- Running / Waiting pills, Ctrl+Shift+J to the next session waiting, Ctrl+Shift+K search across machines.
+- A MACHINE panel per node (CPU, RAM, GPU), sampled by each node and sent up.
+- Notifications name the machine; a click opens that session, whichever machine it is on.
+- Window size and tree width restored. Memory measured the way claude-sessions' README does.
+- A turn guard in the node, for every agent: limits per turn (API calls, tokens, minutes); past one, the turn
+  pauses and asks. Lesson: Hermes session `local-2352…` made 304 API calls, ~72.8M input tokens, in two turns
+  with nothing left to do.
+- Done when: each item checked with a screenshot run (`--shot`) and the smoke test.
+
+### v2, only on its signal
+
+| What | Signal |
+|---|---|
+| A machine dials in to a node (TCP on the tailnet, Tailscale identity) | a machine that can't run sshd |
+| A phone, web or Telegram client of the node | permission requests to answer away from the desk |
+| The node as an ACP agent upward, Zed as the window | wanting Zed's editor beside the chat |
+
+## Rules carried over
+
+- Tests run beside the user's app and never stop it: their own `AGENT_CLIENT_DIR`
+  (`~/research/agent-client-tray/smoke.sh` does it). The user's window is how they talk to the agent.
+- gpui: nothing blocking on the UI thread (`cx.spawn` runs there); the app quits only by `cx.quit()`
+  (`QuitMode::Explicit`).
