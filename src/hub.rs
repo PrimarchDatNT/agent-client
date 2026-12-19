@@ -177,10 +177,19 @@ impl Hub {
     /// The new build in place of this window: the sessions stay in the service, so nothing is lost.
     pub fn restart(&self, cx: &mut gpui::App) {
         let Some(exe) = &self.exe else { return };
+        // the D-Bus name goes first: a new build that finds the name still held would ask to show and
+        // leave, and this one is about to quit — the app would be gone
+        let name = crate::tray::release_name();
         let started = Command::new(exe).args(std::env::args().skip(1)).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
         match started {
             Ok(_) => cx.quit(),
-            Err(e) => eprintln!("agent-client: restart: {e}"),
+            Err(e) => {
+                eprintln!("agent-client: restart: {e}");
+                // the start failed: the name comes back, a later start must still find this app
+                if let Some(name) = name {
+                    crate::tray::retake_name(&name);
+                }
+            }
         }
     }
 
@@ -278,6 +287,7 @@ impl Hub {
             }
             Incoming::Msg(FromService::Hello { version, .. }) => self.service_version = version,
             Incoming::Msg(FromService::Sessions { mut list }) => {
+                let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
                 if !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
@@ -290,6 +300,20 @@ impl Hub {
                 self.listed = true;
                 for s in &list {
                     self.list_folder(&s.cwd, cx);
+                }
+                // a status that changed now is worth a notification when the window is closed or not
+                // focused; the list replayed after a reconnect (same status as before) is not. The
+                // window's presence and focus are read here, as they are now (this runs on the UI thread)
+                let open = !cx.windows().is_empty();
+                let focused = cx.active_window().is_some();
+                for s in &list {
+                    if let Some(kind) = crate::notify::decide(before.get(&s.sid).copied(), s.status, open, focused) {
+                        let what = match kind {
+                            crate::notify::Kind::Waiting => format!("{} waits for an answer", crate::notify::describe(s)),
+                            crate::notify::Kind::TurnEnded => format!("{}: the turn ended", crate::notify::describe(s)),
+                        };
+                        crate::notify::send(s.sid.clone(), what);
+                    }
                 }
                 self.sessions = list;
             }

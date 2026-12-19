@@ -22,12 +22,14 @@ mod api;
 mod daemon;
 mod hub;
 mod icons;
+mod notify;
 mod proto;
 #[cfg(feature = "shot")]
 mod shot;
 mod style;
 mod thread;
 mod trajectory;
+mod tray;
 mod ui;
 
 use std::io::Write;
@@ -120,8 +122,6 @@ fn dock_icon() {
 
 fn gui(a: Args) {
     use gpui::prelude::*;
-    use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
-    use gpui_component::Root;
 
     // the service runs where the agent does: here, or on the ssh host, with the command that follows the host
     let (target, agent) = match api::ssh_prefix(&a.agent) {
@@ -129,34 +129,121 @@ fn gui(a: Args) {
         None => (hub::Target::Local, a.agent.clone()),
     };
     let (launch, cwd, host) = (a.agent.clone(), a.cwd.display().to_string(), api::host(&a.agent));
+    // one app per target: a second start asks the first to show its window and leaves
+    if !tray::first_instance(&tray::dbus_name(&target)) {
+        return;
+    }
     gpui_platform::application().run(move |cx| {
         #[cfg(target_os = "macos")]
         dock_icon();
         gpui_component::init(cx);
         style::init(cx);
-        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            // macOS: the traffic lights over the tree's header, as claude-sessions has them
-            titlebar: Some(TitlebarOptions {
-                title: Some("Agent client".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(13.), px(13.))),
-            }),
-            window_min_size: Some(size(px(760.), px(480.))),
-            // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
-            app_id: Some("agent-client".into()),
-            ..Default::default()
-        };
-        cx.open_window(options, move |window, cx| {
-            let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
-            cx.new(|cx| Root::new(hub, window, cx))
+        // gpui's default on Linux quits once the last window closes, before the handler below can keep the app
+        // in the tray: quitting is that handler's call (or the tray menu's)
+        cx.set_quit_mode(gpui::QuitMode::Explicit);
+        // the hub outlives its window: closed to the tray, the window goes, the hub (its state and the
+        // service connection) goes on, and a new window is made around it
+        let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
+        tray::start();
+        open_window(hub.clone(), cx).detach_and_log_err(cx);
+        // with a tray, closing the window ends only the window (the tray icon brings it back); without
+        // one, the app quits as before
+        cx.on_window_closed(|cx, _| {
+            if !tray::can_hide() {
+                cx.quit();
+            }
         })
-        .detach_and_log_err(cx);
-        // the sessions stay in the service: closing the window ends only the window
-        cx.on_window_closed(|cx, _| cx.quit()).detach();
+        .detach();
+        // what the tray and the notifications ask of the app, while the window is open or closed. This runs on
+        // the UI thread: it awaits the channel (never a blocking wait, or the event loop never gets the thread
+        // back and no window is drawn), and every ask that came while a show was in flight counts once, so two
+        // Show requests at once (a double tray click, a notification click and its Show) make one window
+        cx.spawn(async move |cx| {
+            while let Ok(first) = tray::rx().recv().await {
+                let mut show = matches!(first, tray::Ask::Show);
+                let mut quit = matches!(first, tray::Ask::Quit);
+                while let Ok(a) = tray::rx().try_recv() {
+                    show |= matches!(a, tray::Ask::Show);
+                    quit |= matches!(a, tray::Ask::Quit);
+                }
+                if quit {
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                if show {
+                    // the window only exists in cx.windows() once the task ran: await it, so a Show right
+                    // after this one can't open a second window
+                    if let Some(task) = cx.update(|cx| show_window(&hub, cx))
+                        && let Err(e) = task.await
+                    {
+                        eprintln!("agent-client: opening the window: {e}");
+                    }
+                    if let Some(sid) = notify::take_clicked() {
+                        cx.update(|cx| hub.update(cx, |h, cx| h.select(&sid, cx)));
+                    }
+                }
+            }
+        })
+        .detach();
         cx.activate(true);
     });
+}
+
+/// The window brought to the front, or made anew when it was closed to the tray. An open window that only
+/// lacks the focus is not "no window": `active_window()` is None then, and asking it made a second window.
+/// The task of making the window, when there is one: await it to be sure it exists.
+fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> Option<gpui::Task<anyhow::Result<gpui::WindowHandle<gpui_component::Root>>>> {
+    use gpui::prelude::*;
+    let task = match cx.windows().into_iter().next() {
+        Some(w) => {
+            let _ = w.update(cx, |_, window, _| window.activate_window());
+            // tre only grants activation for a bar click (or a token it issued): a notification click or
+            // a second start may leave the window behind. When it is still not active a moment later,
+            // close it and make a new one — the new window comes to the front on its own.
+            let hub = hub.clone();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let active = cx.update(|cx| w.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false));
+                // without a tray, closing the window quits the app (`on_window_closed`): leave it behind then
+                if !active && tray::can_hide() {
+                    cx.update(|cx| {
+                        let _ = w.update(cx, |_, window, _| window.remove_window());
+                        open_window(hub, cx).detach_and_log_err(cx);
+                    });
+                }
+            })
+            .detach();
+            None
+        }
+        None => Some(open_window(hub.clone(), cx)),
+    };
+    cx.activate(true);
+    task
+}
+
+/// The chat window around the hub (new each time it is closed to the tray and shown again).
+fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> gpui::Task<anyhow::Result<gpui::WindowHandle<gpui_component::Root>>> {
+    use gpui::prelude::*;
+    use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+    use gpui_component::Root;
+
+    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        // macOS: the traffic lights over the tree's header, as claude-sessions has them
+        titlebar: Some(TitlebarOptions {
+            title: Some("Agent client".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(13.), px(13.))),
+        }),
+        window_min_size: Some(size(px(760.), px(480.))),
+        // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
+        app_id: Some("agent-client".into()),
+        ..Default::default()
+    };
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| Root::new(hub.clone(), window, cx))
+    })
 }
 
 /// One prompt without a window: every event printed as it arrives.
