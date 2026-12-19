@@ -165,6 +165,8 @@ pub(crate) struct Session {
     pending: HashSet<u64>,
     /// a session of another machine's service, mirrored here (`machines.rs`)
     pub remote: Option<Remote>,
+    /// its running turn as the turn guard counts it (`guard.rs`); a mirror's is kept where it runs
+    turn: crate::guard::Turn,
 }
 
 /// Where a mirrored session is, and how far its mirror goes.
@@ -181,7 +183,7 @@ pub(crate) struct Remote {
 
 impl Session {
     pub fn mirror(info: SessionInfo, remote: Remote) -> Session {
-        Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: Some(remote) }
+        Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: Some(remote), turn: Default::default() }
     }
 }
 
@@ -189,6 +191,8 @@ impl Session {
 pub(crate) struct Client {
     pub tx: mpsc::Sender<Arc<str>>,
     pub version: u32,
+    /// wants the machines' load (`ToService::Stats`)
+    pub stats: bool,
 }
 
 #[derive(Default)]
@@ -202,6 +206,10 @@ pub(crate) struct Inner {
     pub machines: BTreeMap<String, crate::machines::Link>,
     /// this machine's name (`machines::own_name`)
     pub name: String,
+    /// the sampler of this machine's load (`sysmon.rs`), made when a client first wants it: sampling while set
+    stats_on: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// some client wants the load (told to the machines reached, `machines::want_stats`)
+    pub stats_wanted: bool,
 }
 
 #[derive(Clone, Default)]
@@ -261,6 +269,7 @@ impl Inner {
                 i.caps = Some(agents::with_acp(Kind::of(&i.kind).caps(), *list, *load, *delete));
             }
             Event::Prompt(text) => {
+                s.turn.begin(crate::guard::limits(), Instant::now());
                 i.prompts += 1;
                 if i.first_prompt.is_empty() {
                     i.first_prompt = text.chars().take(200).collect();
@@ -278,12 +287,15 @@ impl Inner {
                 }
             }
             Event::TurnEnded(_) => {
+                s.turn.end();
                 s.pending.clear();
                 if i.status != Status::Closed {
                     i.status = Status::Ready;
                 }
             }
+            Event::Api(line) => s.turn.api(line),
             Event::Closed(why) => {
+                s.turn.end();
                 i.status = Status::Closed;
                 i.closed = why.clone();
                 s.commands = None;
@@ -313,8 +325,32 @@ impl Inner {
         if after != before || fold {
             s.log.save_info(&s.info);
         }
+        // past a limit of the turn guard: stopped (below)
+        let over = if s.remote.is_none() { s.turn.over(Instant::now()) } else { None };
         if after != before {
             self.broadcast_list();
+        }
+        if let Some(why) = over {
+            self.guard_stop(sid, why);
+        }
+    }
+
+    /// The turn guard stops the session's turn (`guard.rs`): the agent is told to cancel it, the windows why.
+    fn guard_stop(&mut self, sid: &str, why: String) {
+        let Some(s) = self.sessions.get(sid) else { return };
+        if let Some(tx) = &s.commands {
+            let _ = tx.try_send(acp::Command::Cancel);
+        }
+        log(&format!("session {sid}: the turn guard stopped the turn: {why}"));
+        self.record(sid, Event::Guarded(why));
+    }
+
+    /// The turns run past their minutes (the guard's other limits are checked as the events come).
+    fn guard_tick(&mut self) {
+        let now = Instant::now();
+        let over: Vec<(String, String)> = self.sessions.iter_mut().filter(|(_, s)| s.remote.is_none()).filter_map(|(sid, s)| s.turn.over(now).map(|why| (sid.clone(), why))).collect();
+        for (sid, why) in over {
+            self.guard_stop(&sid, why);
         }
     }
 }
@@ -392,7 +428,7 @@ fn restore(service: &Service, dir: &Path) {
             (info.kind, info.label, info.caps) = (kind.name().into(), kind.label().into(), Some(kind.caps()));
         }
         let (sid, alive) = (info.sid.clone(), info.status != Status::Closed);
-        g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None });
+        g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None, turn: Default::default() });
         if alive {
             g.record(&sid, Event::Closed("the agent service stopped".into()));
         }
@@ -407,6 +443,7 @@ fn idle_exit(service: Service, path: PathBuf, _lock: File) {
     loop {
         std::thread::sleep(Duration::from_secs(5));
         let mut g = service.lock();
+        g.guard_tick();
         // closed sessions are only their logs, on disk: they keep nothing running
         if g.sessions.values().any(|s| s.commands.is_some()) || !g.clients.is_empty() {
             g.empty_since = None;
@@ -429,7 +466,7 @@ fn serve(service: Service, stream: UnixStream) {
         let mut g = service.lock();
         g.next_client += 1;
         let id = g.next_client;
-        g.clients.insert(id, Client { tx, version: 0 });
+        g.clients.insert(id, Client { tx, version: 0, stats: false });
         id
     };
     std::thread::spawn(move || write_lines(write_half, rx));
@@ -447,6 +484,29 @@ fn serve(service: Service, stream: UnixStream) {
     g.clients.remove(&id);
     for s in g.sessions.values_mut() {
         s.watchers.remove(&id);
+    }
+    want_stats(&service, &mut g);
+}
+
+/// The machine's load sampled while a client wants it, and asked of the machines reached.
+fn want_stats(service: &Service, g: &mut Inner) {
+    let wanted = g.clients.values().any(|c| c.stats);
+    if wanted && g.stats_on.is_none() {
+        let service = service.clone();
+        g.stats_on = Some(crate::sysmon::start(move |stats| {
+            let g = service.lock();
+            let l = line(&FromService::Stats { machine: String::new(), stats });
+            for c in g.clients.values().filter(|c| c.stats) {
+                let _ = c.tx.send(l.clone());
+            }
+        }));
+    }
+    if let Some(on) = &g.stats_on {
+        on.store(wanted, std::sync::atomic::Ordering::Relaxed);
+    }
+    if wanted != g.stats_wanted {
+        g.stats_wanted = wanted;
+        crate::machines::want_stats(g);
     }
 }
 
@@ -516,7 +576,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 ..Default::default()
             };
             let log = Log::create(sessions_dir().join(&sid), &info);
-            g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new(), remote: None });
+            g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new(), remote: None, turn: Default::default() });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
             let (service, agent) = (service.clone(), def.command);
@@ -597,6 +657,18 @@ fn handle(service: &Service, client: u64, msg: ToService) {
         ToService::DeletePast { sid, id } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::DeletePast { sid, id }),
         // it goes from here when it goes from that machine's list
         ToService::Close { sid } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Close { sid }),
+        ToService::Guard { sid, off } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Guard { sid, off }),
+        ToService::Stats { on } => {
+            if let Some(c) = g.clients.get_mut(&client) {
+                c.stats = on;
+            }
+            want_stats(service, &mut g);
+        }
+        ToService::Guard { sid, off } => {
+            if let Some(s) = g.sessions.get_mut(&sid) {
+                s.turn.off_next = off;
+            }
+        }
         ToService::Prompt { sid, text } => {
             let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) else { return };
             g.record(&sid, Event::Prompt(text.clone()));
@@ -737,7 +809,7 @@ mod tests {
 
     fn session(inner: &mut Inner, sid: &str) {
         let info = SessionInfo { sid: sid.into(), kind: "claude".into(), caps: Some(Kind::Claude.caps()), ..Default::default() };
-        inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None });
+        inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None, turn: Default::default() });
     }
 
     #[test]
@@ -745,7 +817,7 @@ mod tests {
         let mut inner = Inner::default();
         session(&mut inner, "s");
         let (tx, rx) = mpsc::channel();
-        inner.clients.insert(1, Client { tx, version: VERSION });
+        inner.clients.insert(1, Client { tx, version: VERSION, stats: false });
         inner.sessions.get_mut("s").unwrap().watchers.insert(1);
         let status = |inner: &Inner| inner.sessions["s"].info.status;
 

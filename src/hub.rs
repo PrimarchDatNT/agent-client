@@ -68,6 +68,10 @@ pub struct Hub {
     pub host: String,
     /// the machines the service reaches (its Hello, then `Machines`)
     pub machines: Vec<MachineInfo>,
+    /// the machines' load for the MACHINE section, by machine (empty: the service's own), as last sampled
+    pub stats: std::collections::BTreeMap<String, crate::sysmon::Stats>,
+    /// the MACHINE section folded to a line a machine
+    pub machine_folded: bool,
     /// a session list came while the window's machine was reached: its sessions are in it
     out: Option<mpsc::Sender<String>>,
     pub conn: Conn,
@@ -85,6 +89,10 @@ pub struct Hub {
     /// second click while it loads (seconds, on another machine) selects it instead of opening it again.
     past_pending: Option<String>,
     past_sids: HashMap<String, String>,
+    /// the session the window showed last: another one shown gets the keys (its composer focused)
+    shown: Option<String>,
+    /// the app's icon was given its count of waiting sessions once (`notify::set_badge`)
+    badged: bool,
     /// the first list came: a service with no session got one then
     listed: bool,
     /// this window's binary, as started: a new build put there offers a restart
@@ -235,6 +243,8 @@ impl Hub {
             cwd,
             host: crate::machines::own_name(),
             machines: vec![],
+            stats: Default::default(),
+            machine_folded: false,
             machine_listed: false,
             out: None,
             conn: Conn::Connecting,
@@ -246,6 +256,8 @@ impl Hub {
             asked_new: false,
             past_pending: None,
             past_sids: HashMap::new(),
+            shown: None,
+            badged: false,
             listed: false,
             exe,
             new_build: false,
@@ -299,6 +311,8 @@ impl Hub {
             cwd: String::new(),
             host: host.to_string(),
             machines: vec![],
+            stats: Default::default(),
+            machine_folded: false,
             machine_listed: true,
             out: None,
             conn: Conn::Up,
@@ -310,6 +324,8 @@ impl Hub {
             asked_new: false,
             past_pending: None,
             past_sids: HashMap::new(),
+            shown: None,
+            badged: false,
             listed: true,
             exe: None,
             new_build: std::env::var_os("SHOT_NEW_BUILD").is_some(),
@@ -536,8 +552,15 @@ impl Hub {
                     self.host = name;
                 }
                 self.machines = machines;
+                // the load of every machine it reaches, every 2 s while the window is up
+                if version >= 7 {
+                    self.send(ToService::Stats { on: true });
+                }
             }
             Incoming::Msg(FromService::Machines { list }) => self.machines = list,
+            Incoming::Msg(FromService::Stats { machine, stats }) => {
+                self.stats.insert(machine, stats);
+            }
             Incoming::Msg(FromService::Sessions { mut list }) => {
                 let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
@@ -571,8 +594,14 @@ impl Hub {
                             crate::notify::Kind::Waiting => format!("{} waits for an answer", crate::notify::describe(s)),
                             crate::notify::Kind::TurnEnded => format!("{}: the turn ended", crate::notify::describe(s)),
                         };
-                        crate::notify::send(s.sid.clone(), what);
+                        crate::notify::send(s.sid.clone(), crate::notify::title(&s.label(), self.machine_name(&s.machine)), what);
                     }
+                }
+                // the sessions waiting, on the app's icon
+                let waiting = list.iter().filter(|s| s.status == Status::Waiting).count();
+                if waiting != self.sessions.iter().filter(|s| s.status == Status::Waiting).count() || !self.badged {
+                    self.badged = true;
+                    crate::notify::set_badge(waiting);
                 }
                 self.sessions = list;
             }
@@ -733,6 +762,12 @@ impl Render for Hub {
             if let Some(view) = self.views.get(&sid).cloned() {
                 let place = { let v = view.read(cx); self.place(v.machine(), v.cwd()) };
                 view.update(cx, |v, _| v.set_place(place));
+                // the view the keys went to is gone from the window (⌘J, ⌘K, a row clicked): its composer has them
+                if self.shown.as_deref() != Some(sid.as_str()) {
+                    self.shown = Some(sid.clone());
+                    let v = view.clone();
+                    window.defer(cx, move |window, cx| v.update(cx, |v, cx| v.focus_composer(window, cx)));
+                }
                 return div().size_full().child(view).into_any_element();
             }
         }

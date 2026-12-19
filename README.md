@@ -10,7 +10,10 @@ tools that ran. The raw ACP traffic is there too.
 
 ![agent-client: the session and its API calls on the left, the chat, one call opened on the right](docs/screenshot.png)
 
-- **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
+- **Left, the tree:** on top, **MACHINE**: each machine's CPU (and its temperature), RAM, swap and GPU, a bar each
+  going yellow at 60 % and red at 85 %, as claude-sessions shows its own machine; folded, a line a machine
+  ("CPU 23% · RAM 78%"). Each machine's service samples its own, every 2 s while a window wants it, and sends it
+  up (below: Machines). Then the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
   the agent's past sessions, then the selected one's model API calls turn by turn (the newest turn first, its
   calls in order; "N earlier calls" reveals 10 more), then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
@@ -26,6 +29,24 @@ tools that ran. The raw ACP traffic is there too.
   (below). Its other tab is the session's **trajectory** (below).
 - **Right, the inspector:** opens for the call (or the traffic) picked in the tree, or the record picked in the
   trajectory, on tabs.
+
+Keys, as claude-sessions has them:
+
+| macOS | Linux | |
+| --- | --- | --- |
+| ⌘K | Ctrl+Shift+K | find a session on any machine: the open ones and the agents' past ones listed so far, by any words of the title, first prompt, folder, machine or agent; ↑ ↓ pick, Enter opens (a past one opens again), Esc closes |
+| ⌘J | Ctrl+Shift+J | the next session waiting for an answer, whichever machine it is on (the longest waiting first, round again) |
+| Ctrl+Shift+B | Ctrl+Shift+B | the tree hidden or shown |
+
+A session that starts waiting for an answer, or finishes a turn, while the window is closed or not in front, sends
+a notification titled with its agent and machine ("Hermes on hp"); a click shows the window on that session,
+whichever machine it runs on. macOS: the app posts its own (UserNotifications; macOS asks once whether to allow
+them), and the Dock icon carries the number of sessions waiting; the bare binary, without its bundle, notifies
+through osascript and a click doesn't reach it. Linux: notify-send with a click action, and the count on the
+launcher (the Unity launcher entry, which KDE's task manager and Dash to Dock show).
+
+The window comes back where it was left, at its size (maximized if it was), and the tree at the width it was
+dragged to: `window.json` beside the sessions' logs. A window resized gives or takes the room from the chat.
 
 The look (palette, fonts, tree) is the one of [claude-sessions](https://github.com/PrimarchDatNT/claude-sessions):
 Google Sans Medium for the interface and RobotoMono Nerd Font Medium for code when installed, the system fonts
@@ -93,6 +114,20 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
   are about 80 MB there.
 - Protocol: one JSON object per line (`src/proto.rs`). Messages and fields are only ever added, so a window and a
   service from different builds keep talking.
+- **The turn guard** (`src/guard.rs`): the service stops a turn that runs past a limit and asks whether to go on.
+  A Hermes session once made 304 API calls, about 72.8M input tokens, in two turns with nothing left to do. The
+  limits, per turn, in `agents.toml` (read again at each turn's start; 0 is no limit):
+
+  ```toml
+  [guard]
+  api_calls = 150          # model API requests (Hermes: its API trace)
+  tokens = 20000000        # input tokens sent, the cached ones included (Hermes: its API trace)
+  minutes = 60             # any agent
+  ```
+
+  Past one, the service cancels the turn (as Stop does) and the window says which limit it passed, with
+  **Continue** (a new turn, its limits counted anew) and **Continue without limits** (none for that one turn).
+  Claude Code and OpenClaw give no API trace: for them only the minutes count.
 
 ## Build
 
@@ -185,6 +220,26 @@ A session there runs there: the link can drop, the laptop can sleep, and the tur
 every 2 s; the session then catches up from where it was, nothing twice. The tree lists the sessions by machine,
 each with how it is reached, and `+` picks the machine first, then one of its agents and a folder there.
 
+MACHINE (`src/sysmon.rs`): each service samples its own machine on a thread of its own, only while some window,
+or a service that reaches it, asks (`Stats`), and passes on the numbers of the machines it reaches. sysinfo reads
+CPU, memory, swap, temperatures and, on macOS, the GPU. On Linux the GPU comes from sysfs instead: sysinfo opens
+the Vulkan driver for an Intel GPU, and Mesa's brings LLVM, ~90 MB that stayed in the service (13 MB → 102 MB
+measured on the desktop). There its name is the PCI ID list's, an AMD GPU's load and memory are its sysfs files,
+and an Intel GPU's load is the engine time in the DRM fdinfo of this user's processes (intel_gpu_top's way); i915
+before Gen 8 (the HP's Sandy Bridge) gives none, and no GPU row shows. NVIDIA's still go through sysinfo (NVML).
+A service older than v7 there sends no numbers, and is asked none.
+
+Memory, measured 2026-12-20:
+
+| | macOS (M4) | Linux (desktop i5-14400, UHD 730) | Linux (HP i5-2450M) |
+| --- | --- | --- | --- |
+| the service, idle | 3.2 MB footprint | 12.6 MB RSS | 13.2 MB RSS |
+| the service, sampling MACHINE | 4.1 MB | 13.9 MB | 14.1 MB |
+| the window, 4 sessions on two machines | 99 MB footprint: 67 MB of it Metal's (drawables, textures), 21 MB heap | | |
+
+(`footprint PID` on macOS, VmRSS on Linux. The window's GPU part is most of it: GPUI's Metal drawables at 2× on a
+1440×900 window.)
+
 ## Run
 
 ```sh
@@ -212,7 +267,7 @@ Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 | `--agent ID` | new sessions run this agent of the service's (`hermes`, `claude`, `openclaw`, or an id from `agents.toml`) |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog; `SHOT_MACHINES=1` sessions on two machines; `SHOT_HOST=HOST` the machine of `SHOT_LIVE`'s sessions) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG, a step `key:cmd-k` presses a key, `find:TEXT` types in ⌘K's field; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog; `SHOT_MACHINES=1` sessions on two machines; `SHOT_HOST=HOST` the machine of `SHOT_LIVE`'s sessions) |
 | `daemon` | the agent service (the window starts it) |
 | `attach` | stdin and stdout joined to this machine's service, starting it if needed (what another machine's service runs over ssh) |
 
@@ -283,6 +338,8 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/folders.rs` | folder suggestions for `+`, run where the agents are |
 | `src/machines.rs` | the other machines' services: the links, their sessions mirrored here |
 | `src/log.rs` | a session's log: on disk, folded at the end of each turn |
+| `src/guard.rs` | the turn guard: a turn's limits, counted in the service |
+| `src/sysmon.rs` | a machine's load for MACHINE, sampled by its service |
 | `src/proto.rs` | what the window and the service say to each other |
 | `src/hub.rs` | the window's connection to the service, its session list |
 | `src/acp.rs` | the ACP connection on a thread of its own |
@@ -290,6 +347,9 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/api.rs` | the API trace: following it and folding it into calls |
 | `src/trajectory.rs` | the trace as a ledger of records, the time axis, the inspector's tabs |
 | `src/ui.rs` | the window |
+| `src/find.rs` | ⌘K's search and ⌘J's next waiting session |
+| `src/winstate.rs` | the window's place, size and tree width, kept |
+| `src/notify.rs` | notifications and the waiting count on the app's icon |
 | `src/ui/ledger.rs` | the Trajectory tab: toolbar, timing overview, ledger |
 | `src/style.rs` | palette and fonts |
 | `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |
@@ -300,7 +360,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
 | `scripts/nodes-check.py` | a session on another service: the link cut mid-turn (a minute, two services here; or ssh to a real machine), then every event once, in order |
 | `scripts/agents-check.py` | each agent checked through a service of its own: prompt, permission allowed and denied, cancel, catch-up, History, close, deleting the test session |
-| `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces, the window opening it, a restart |
+| `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces (`slow N` for a long turn, `ask …` for a permission request), the window opening it, a restart |
 
 ## License
 

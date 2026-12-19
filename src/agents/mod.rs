@@ -199,6 +199,10 @@ pub fn config_path() -> PathBuf {
 struct File {
     #[serde(default)]
     agent: Vec<Entry>,
+    /// the turn guard's limits: `guard.rs` reads them, here they are only allowed
+    #[serde(default)]
+    #[allow(dead_code)]
+    guard: Option<toml::Value>,
 }
 
 #[derive(Deserialize)]

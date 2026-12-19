@@ -58,6 +58,8 @@ pub enum Event {
     Closed(String),
     /// a line of the model API trace (see `api.rs`)
     Api(String),
+    /// the turn guard stopped the turn (`guard.rs`): the limit it passed
+    Guarded(String),
     /// a prompt sent to the agent
     Prompt(String),
     /// a permission request answered: the option's name, or "cancelled"

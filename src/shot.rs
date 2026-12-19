@@ -70,9 +70,20 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     let secs = |var, default| std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
     let live_mode = std::env::var_os("SHOT_LIVE").is_some();
     live(&mut cx, win.into(), if live_mode { secs("SHOT_WAIT", 5.) } else { 0.2 });
-    // a step `mark:TEXT` puts TEXT in the new-session dialog's folder field as an input method composing it does
+    // a step `mark:TEXT` puts TEXT in the new-session dialog's folder field as an input method composing it does;
+    // `key:STROKE` presses a key the way the platform does (cmd-k, down, enter); `find:TEXT` puts TEXT in ⌘K's field
     for step in std::env::var("SHOT_CLICK").unwrap_or_default().split(';') {
-        if let Some(text) = step.strip_prefix("mark:") {
+        if let Some(stroke) = step.strip_prefix("key:") {
+            let Ok(keystroke) = gpui::Keystroke::parse(Box::leak(stroke.to_string().into_boxed_str())) else { continue };
+            let _ = cx.update_window(win.into(), |_, window, cx| {
+                window.dispatch_event(gpui::PlatformInput::KeyDown(gpui::KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }), cx);
+            });
+        } else if let Some(text) = step.strip_prefix("find:") {
+            let view = LIVE_HUB.with(|h| h.borrow().as_ref().and_then(|h| cx.read_entity(h, |h, _| h.selected_view())));
+            if let Some(view) = view {
+                let _ = cx.update_window(win.into(), |_, window, cx| view.update(cx, |v, cx| v.find_for_shot(text, window, cx)));
+            }
+        } else if let Some(text) = step.strip_prefix("mark:") {
             let view = LIVE_HUB.with(|h| h.borrow().as_ref().and_then(|h| cx.read_entity(h, |h, _| h.selected_view())));
             if let Some(view) = view {
                 let _ = cx.update_window(win.into(), |_, window, cx| view.update(cx, |v, cx| v.mark_folder_for_shot(text, window, cx)));

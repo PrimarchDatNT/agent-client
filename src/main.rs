@@ -28,6 +28,7 @@ mod agents;
 mod api;
 mod daemon;
 mod folders;
+mod guard;
 mod hub;
 mod icons;
 mod log;
@@ -36,7 +37,10 @@ mod notify;
 mod proto;
 #[cfg(feature = "shot")]
 mod shot;
+mod find;
+mod winstate;
 mod style;
+mod sysmon;
 mod thread;
 mod trajectory;
 mod tray;
@@ -166,6 +170,7 @@ fn gui(a: Args) {
         dock_icon();
         gpui_component::init(cx);
         style::init(cx);
+        notify::init();
         // gpui's default on Linux quits once the last window closes, before the handler below can keep the app
         // in the tray: quitting is that handler's call (or the tray menu's)
         cx.set_quit_mode(gpui::QuitMode::Explicit);
@@ -260,22 +265,43 @@ fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> gpui::Task<an
     use gpui::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
     use gpui_component::Root;
 
-    let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+    // where the window was left, when that is still on a display; else its size (or 1440×900) in the middle
+    let kept = winstate::get();
+    let wanted = if kept.w > 0. { size(px(kept.w), px(kept.h)) } else { size(px(1440.), px(900.)) };
+    let at = Bounds { origin: point(px(kept.x), px(kept.y)), size: wanted };
+    let shown = kept.w > 0. && cx.displays().iter().any(|d| d.bounds().intersects(&at));
+    let bounds = if shown { at } else { Bounds::centered(None, wanted, cx) };
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(if kept.maximized { WindowBounds::Maximized(bounds) } else { WindowBounds::Windowed(bounds) }),
         // macOS: the traffic lights over the tree's header, as claude-sessions has them
         titlebar: Some(TitlebarOptions {
             title: Some("Agent client".into()),
             appears_transparent: true,
             traffic_light_position: Some(point(px(13.), px(13.))),
         }),
-        window_min_size: Some(size(px(760.), px(480.))),
+        window_min_size: Some(size(px(winstate::MIN_W), px(winstate::MIN_H))),
         // Linux: matches the desktop entry `scripts/install-linux.sh` writes, and with it the icon
         app_id: Some("agent-client".into()),
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
-        cx.new(|cx| Root::new(hub.clone(), window, cx))
+        cx.new(|cx| {
+            // the window's place and size kept as it moves (written once it rests)
+            cx.observe_window_bounds(window, |_, window, _| {
+                let (b, maximized) = match window.window_bounds() {
+                    WindowBounds::Windowed(b) => (b, false),
+                    WindowBounds::Maximized(b) => (b, true),
+                    // full screen: kept as the window it was
+                    WindowBounds::Fullscreen(b) => (b, false),
+                };
+                winstate::update(|s| {
+                    (s.x, s.y, s.w, s.h) = (f32::from(b.origin.x), f32::from(b.origin.y), f32::from(b.size.width), f32::from(b.size.height));
+                    s.maximized = maximized;
+                });
+            })
+            .detach();
+            Root::new(hub.clone(), window, cx)
+        })
     })
 }
 
@@ -291,6 +317,7 @@ fn probe(a: Args, prompt: String) {
     let stamp = |t0: std::time::Instant| format!("{:6.2}s", t0.elapsed().as_secs_f32());
     while let Ok(ev) = ev_rx.recv_blocking() {
         match ev {
+            acp::Event::Guarded(why) => println!("{} guard: {why}", stamp(t0)),
             acp::Event::Trace(dir, line) => {
                 if let Some(f) = trace.as_mut() {
                     let d = match dir {

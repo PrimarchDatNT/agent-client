@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 6;
+pub const VERSION: u32 = 7;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -95,11 +95,23 @@ pub enum ToService {
         machine: String,
         dir: String,
     },
+    /// the turn guard (`guard.rs`) off for the session's next turn, or on again (v7)
+    Guard { sid: String, off: bool },
+    /// the machines' load (CPU, memory, GPU) every 2 s while `on`, this machine's and those it reaches: answered
+    /// with `Stats` (v7)
+    Stats { on: bool },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
 pub enum FromService {
+    /// a machine's load (`ToService::Stats`): `machine` empty for the service's own, else as `MachineInfo::name`
+    /// (v7)
+    Stats {
+        #[serde(default)]
+        machine: String,
+        stats: crate::sysmon::Stats,
+    },
     /// `agents`: the agents this service runs, the first one the default (v5)
     Hello {
         version: u32,

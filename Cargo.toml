@@ -22,12 +22,17 @@ toml = "0.8"
 serde = { version = "1.0.229", features = ["derive"] }
 unicode-normalization = "0.1"
 libc = "0.2"
+# the MACHINE section's numbers, sampled by each node (sysmon.rs); claude-sessions' version and features
+sysinfo = { version = "0.40", default-features = false, features = ["system", "component", "gpu"] }
 
 # the Dock icon of a bare binary (no bundle to take one from); the same crates and versions gpui uses
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSDockTile"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSString", "NSBundle", "NSError", "NSObject"] }
+# the app's own notifications (a click shows the session) and the Dock badge: claude-sessions' crates (notify.rs)
+block2 = "0.6"
+objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationTrigger"] }
 
 # the panel's tray icon (StatusNotifierItem + its menu), the same ksni and zbus claude-sessions pins
 [target.'cfg(target_os = "linux")'.dependencies]

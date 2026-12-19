@@ -3,7 +3,8 @@
 
 A prompt "stream N" answers with N text chunks (thoughts and message, a tool call every few hundred), each a
 `session/update` notification, then the turn's usage; "slow N" with N message chunks 20 ms apart (a turn to
-stop the node in the middle of); any other prompt gets a one-line answer. `session/load`
+stop the node in the middle of); "ask …" asks the window's leave for a command (`session/request_permission`)
+and answers once it has it; any other prompt gets a one-line answer. `session/load`
 replays a short history; `session/list` lists the sessions made here. Stdlib only.
 """
 import json
@@ -80,6 +81,23 @@ def main():
                     chunk(sid, "agent_message_chunk", f"w{i} ")
                     out.flush()
                     time.sleep(0.02)
+            elif words[:1] == ["ask"]:
+                rid = f"perm-{time.time()}"
+                send({"jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+                    "sessionId": sid,
+                    "toolCall": {"toolCallId": "call-ask", "title": " ".join(words[1:]) or "rm -rf build", "kind": "execute", "status": "pending"},
+                    "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}, {"optionId": "reject", "name": "Reject", "kind": "reject_once"}]}})
+                out.flush()
+                answer = {}
+                for l in sys.stdin:
+                    try:
+                        a = json.loads(l)
+                    except ValueError:
+                        continue
+                    if a.get("id") == rid:
+                        answer = a.get("result") or {}
+                        break
+                chunk(sid, "agent_message_chunk", f"answered: {json.dumps(answer.get('outcome'))}")
             else:
                 chunk(sid, "agent_message_chunk", f"you said: {text}")
             r = {"stopReason": "end_turn", "usage": {"inputTokens": 1200, "outputTokens": 300, "totalTokens": 1500}}

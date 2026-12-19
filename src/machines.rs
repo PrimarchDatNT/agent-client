@@ -153,6 +153,13 @@ pub fn name_of(host: &str) -> String {
     name.trim_start_matches('-').to_string()
 }
 
+/// The machines reached are asked for their load while a client here wants it (`daemon::want_stats`).
+pub fn want_stats(g: &Inner) {
+    for l in g.machines.values().filter(|l| l.info.state == State::Up && l.info.version >= 7) {
+        l.send(&ToService::Stats { on: g.stats_wanted });
+    }
+}
+
 /// The machine of a `MACHINE/sid` this service passes on, and the sid there.
 pub fn split(sid: &str) -> Option<(&str, &str)> {
     sid.split_once('/')
@@ -339,6 +346,10 @@ fn from_there(g: &mut Inner, name: &str, msg: FromService) {
             l.info.state = State::Up;
             l.listed = false;
             l.info.why.clear();
+            // a node before v7 knows no Stats
+            if g.stats_wanted && version >= 7 {
+                attach.push(ToService::Stats { on: true });
+            }
             crate::daemon::log(&format!("machine {name}: up, v{version}"));
             // the sessions windows look at catch up from where the link dropped
             for a in attach {
@@ -405,6 +416,14 @@ fn from_there(g: &mut Inner, name: &str, msg: FromService) {
         FromService::Err { msg } => crate::daemon::log(&format!("machine {name} says: {msg}")),
         // the machines it reaches itself: not shown here (yet)
         FromService::Machines { .. } => {}
+        // a machine's load (its own, or one it reaches): to the clients that want it, under its name here
+        FromService::Stats { machine, stats } => {
+            let machine = if machine.is_empty() { name.to_string() } else { format!("{name}/{machine}") };
+            let line: Arc<str> = serde_json::to_string(&FromService::Stats { machine, stats }).unwrap_or_default().into();
+            for c in g.clients.values().filter(|c| c.stats) {
+                let _ = c.tx.send(line.clone());
+            }
+        }
     }
 }
 

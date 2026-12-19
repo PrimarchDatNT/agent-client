@@ -177,8 +177,16 @@ pub struct ChatView {
     turn_started: Option<Instant>,
     /// Stop was pressed in this turn: the agent is told, the turn not ended yet.
     stopping: bool,
+    /// the turn guard stopped the last turn: the limit it passed (`Event::Guarded`), until the next prompt
+    guarded: Option<String>,
     started: Instant,
     _subs: Vec<Subscription>,
+    /// ⌘K's overlay is up (`find.rs`): its field, the hit picked, and while up the keys ↑ ↓ taken from the field
+    find_open: bool,
+    find_query: Entity<InputState>,
+    find_pick: usize,
+    find_keys: Option<Subscription>,
+    find_scroll: ScrollHandle,
 }
 
 impl ChatView {
@@ -207,6 +215,7 @@ impl ChatView {
         let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder(format!("Message {label}…")).submit_on_enter(true));
         let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
         let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("~/Projects/…"));
+        let find_query = cx.new(|cx| InputState::new(window, cx).placeholder("Find a session on any machine: title, prompt, folder, machine"));
         let input_window = window.window_handle().window_id();
         let traj_list = ListState::new(0, ListAlignment::Top, px(600.));
         traj_list.set_follow_mode(FollowMode::Tail);
@@ -272,8 +281,14 @@ impl ChatView {
             session: String::new(),
             turn_started: None,
             stopping: false,
+            guarded: None,
             started: Instant::now(),
             _subs: vec![],
+            find_open: false,
+            find_query,
+            find_pick: 0,
+            find_keys: None,
+            find_scroll: ScrollHandle::new(),
         };
         this.subscribe_inputs(window, cx);
         this.refresh_ledger();
@@ -314,7 +329,17 @@ impl ChatView {
             InputEvent::PressEnter { .. } => this.start_new(None, cx),
             _ => {}
         });
-        self._subs = vec![sub, search, folder];
+        let find_query = self.find_query.clone();
+        let find = cx.subscribe(&find_query, |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+            InputEvent::Change => {
+                this.find_pick = 0;
+                this.find_scroll.scroll_to_item(0);
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => this.find_go(None, cx),
+            _ => {}
+        });
+        self._subs = vec![sub, search, folder, find];
     }
 
     /// The view of one of the service's sessions; its events come through the hub (`on_logged`).
@@ -352,6 +377,163 @@ impl ChatView {
 
     /// The new-session dialog (`+`): this session's machine and agent picked, its folder in the field, the rows
     /// for it asked.
+    pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// ⌘K: the overlay finding a session on any machine (`find.rs`). ↑ ↓ pick a hit while it is up: taken before
+    /// the field, which would move its caret with them.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.hub_entity().is_none() {
+            return;
+        }
+        self.find_open = true;
+        self.new_open = false;
+        self.menu = None;
+        self.find_pick = 0;
+        self.find_query.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.focus(window, cx);
+        });
+        let me = cx.entity().downgrade();
+        let wid = window.window_handle().window_id();
+        self.find_keys = Some(cx.intercept_keystrokes(move |e, window, cx| {
+            let k = &e.keystroke;
+            let step = match k.key.as_str() {
+                "up" => -1,
+                "down" => 1,
+                _ => return,
+            };
+            if window.window_handle().window_id() != wid || k.modifiers.modified() {
+                return;
+            }
+            if me.update(cx, |v, cx| v.find_step(step, cx)).is_ok() {
+                cx.stop_propagation();
+            }
+        }));
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_open = false;
+        self.find_keys = None;
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
+    fn find_hits(&self, cx: &App) -> Vec<crate::find::Hit> {
+        let query = self.find_query.read(cx).value().to_string();
+        self.hub_entity().map(|h| crate::find::hits(h.read(cx), &query)).unwrap_or_default()
+    }
+
+    fn find_step(&mut self, step: i32, cx: &mut Context<Self>) {
+        let n = self.find_hits(cx).len();
+        if n == 0 {
+            return;
+        }
+        self.find_pick = (self.find_pick as i32 + step).clamp(0, n as i32 - 1) as usize;
+        self.find_scroll.scroll_to_item(self.find_pick);
+        cx.notify();
+    }
+
+    /// The hit picked (or `pick`) opened: an open session shown, a past one opened again on its machine.
+    fn find_go(&mut self, pick: Option<usize>, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub_entity() else { return };
+        let Some(hit) = self.find_hits(cx).into_iter().nth(pick.unwrap_or(self.find_pick)) else { return };
+        self.find_open = false;
+        self.find_keys = None;
+        hub.update(cx, |h, cx| match &hit.found {
+            crate::find::Found::Open(sid) => h.select(sid, cx),
+            crate::find::Found::Past(key, p) => h.open_past(key, p, cx),
+        });
+        cx.notify();
+    }
+
+    /// ⌘J: the next session waiting for an answer, on whichever machine.
+    fn next_waiting(&mut self, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub_entity() else { return };
+        let next = {
+            let h = hub.read(cx);
+            crate::find::next_waiting(&h.sessions, h.selected.as_deref())
+        };
+        if let Some(sid) = next {
+            hub.update(cx, |h, cx| h.select(&sid, cx));
+        }
+    }
+
+    /// The overlay of ⌘K: the field, the hits under it, the one picked lit.
+    fn find_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let hits = self.find_hits(cx);
+        let pick = self.find_pick.min(hits.len().saturating_sub(1));
+        let mut list = v_flex().id("find-list").max_h(px(460.)).overflow_y_scroll().track_scroll(&self.find_scroll);
+        for (i, hit) in hits.iter().enumerate() {
+            let on = i == pick;
+            let pill = match hit.status {
+                Some(Status::Running) => Some(("Running", ACCENT)),
+                Some(Status::Waiting) => Some(("Waiting", WAIT)),
+                Some(Status::Starting) => Some(("Starting", WAIT)),
+                Some(_) => None,
+                None => Some(("History", FG_DIM)),
+            };
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("find-{i}")))
+                    .px(px(12.))
+                    .py(px(7.))
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .when(on, |d| d.bg(c(SEL_OFF)))
+                    .when(!on, |d| d.hover(|s| s.bg(ca(0xffffff, 0.04))))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(div().truncate().text_size(px(13.5)).text_color(c(if on { FG_STRONG } else { FG })).child(hit.title.clone()))
+                            .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(hit.sub.clone())),
+                    )
+                    .when_some(pill, |d, (text, color)| {
+                        d.child(div().flex_none().px(px(7.)).h(px(18.)).flex().items_center().rounded(px(9.)).bg(ca(color, 0.16)).text_size(px(11.)).text_color(c(color)).child(text))
+                    })
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.find_go(Some(i), cx))),
+            );
+        }
+        let key = if MAC { "⌘K" } else { "Ctrl+Shift+K" };
+        div()
+            .id("find-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(ca(0x000000, 0.45))
+            .flex()
+            .items_start()
+            .justify_center()
+            .pt(px(90.))
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.close_find(window, cx)))
+            .child(
+                v_flex()
+                    .id("find-card")
+                    .w(px(640.))
+                    .max_h(px(600.))
+                    .p(px(12.))
+                    .gap(px(8.))
+                    .rounded(px(10.))
+                    .bg(c(BG_MENU))
+                    .border_1()
+                    .border_color(c(BORDER_INPUT))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(Input::new(&self.find_query))
+                    .child(if hits.is_empty() {
+                        div().px(px(12.)).py(px(10.)).text_size(px(13.)).text_color(c(FG_DIM)).child("No session matches.").into_any_element()
+                    } else {
+                        list.into_any_element()
+                    })
+                    .child(div().px(px(4.)).text_size(px(11.5)).text_color(c(FG_DIM)).child(format!("↑ ↓ pick · Enter open · Esc close · {key} again from any session"))),
+            )
+            .into_any_element()
+    }
+
     fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hub) = self.hub_entity() else { return };
         let home = hub.read(cx).folder(&self.machine, &self.cwd).map(|f| f.home.clone()).unwrap_or_default();
@@ -380,6 +562,13 @@ impl ChatView {
 
     /// For screenshots: `text` in the new-session dialog's folder field as an input method still composing puts it
     /// (marked: no change is said).
+    #[cfg(feature = "shot")]
+    pub fn find_for_shot(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_query.update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+        self.find_pick = 0;
+        cx.notify();
+    }
+
     #[cfg(feature = "shot")]
     pub fn mark_folder_for_shot(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::EntityInputHandler;
@@ -598,6 +787,7 @@ impl ChatView {
                 self.changed(c);
                 self.state = State::Running;
                 self.stopping = false;
+                self.guarded = None;
                 // the turn's clock starts when the service sent the prompt, also for a window opened later
                 let ago = Duration::from_millis(now_ms().saturating_sub(at));
                 self.turn_started = Instant::now().checked_sub(ago).or(Some(Instant::now()));
@@ -644,6 +834,12 @@ impl ChatView {
             Event::Failed(why) => {
                 let c = self.thread.push(Entry::Notice(why));
                 self.changed(c);
+            }
+            Event::Guarded(why) => {
+                let c = self.thread.push(Entry::Notice(format!("the turn guard stopped the turn: {why}")));
+                self.changed(c);
+                self.stopping = true;
+                self.guarded = Some(why);
             }
             Event::Api(line) => {
                 let follow = self.tree_at_bottom();
@@ -847,6 +1043,9 @@ impl ChatView {
         match self.hub_entity() {
             // every session the service holds: this one as its card, the others as rows to switch to
             Some(hub) => {
+                if let Some(machine) = self.machine_section(&hub, cx) {
+                    col = col.child(machine).child(divider());
+                }
                 let rows: Vec<(SessionInfo, String, Option<Arc<crate::icons::Folder>>)> = {
                     let h = hub.read(cx);
                     h.sessions.iter().map(|s| (s.clone(), h.place(&s.machine, &s.cwd), h.folder(&s.machine, &s.cwd))).collect()
@@ -1919,10 +2118,11 @@ impl ChatView {
                         .text_size(px(term_size()))
                         .text_color(c(TERM_GREEN))
                         .child(spinner_el(frame, 3.5, TERM_GREEN))
-                        .child(format!("Working… ({secs}s · esc to interrupt)")),
+                        .child(if self.stopping { format!("Stopping… ({secs}s)") } else { format!("Working… ({secs}s · esc to interrupt)") }),
                 )
             })
             .when(self.state == State::Closed, |d| d.child(self.closed_bar(cx)))
+            .when(self.state == State::Ready && self.guarded.is_some(), |d| d.child(self.guard_bar(cx)))
             .child(
                 // the prompt, and under it in the same box the pickers and the context (`composer_bar`)
                 v_flex()
@@ -1949,6 +2149,53 @@ impl ChatView {
 
     /// Above a closed session's composer: why it closed, and Continue when the agent can open it again with its
     /// history (`Hub::continue_session`).
+    /// Above the composer after the turn guard stopped a turn: why, and whether to go on, with the limits (they
+    /// count anew) or without them for that one turn.
+    fn guard_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let why = self.guarded.clone().unwrap_or_default();
+        let can = self.connected(cx);
+        // an older service has no Guard: the limits stay
+        let unlimited = self.hub_entity().is_some_and(|h| h.read(cx).service_version >= 7);
+        let action = |id: &'static str, label: &'static str, accent: bool| {
+            div()
+                .id(id)
+                .h(px(26.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(5.))
+                .border_1()
+                .when(accent, |d| d.bg(ca(ACCENT, 0.12)).border_color(ca(ACCENT, 0.6)).text_color(c(ACCENT)))
+                .when(!accent, |d| d.bg(c(BG_INPUT)).border_color(c(BORDER_INPUT)).text_color(c(FG)))
+                .cursor_pointer()
+                .child(label)
+        };
+        h_flex()
+            .px(px(22.))
+            .pb(px(8.))
+            .gap(px(10.))
+            .text_size(px(13.))
+            .text_color(c(WAIT))
+            .child(div().flex_1().min_w_0().truncate().child(format!("Stopped by the turn guard: {why}. Go on?")))
+            .when(can, |d| {
+                d.child(action("guard-go", "Continue", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_on(false, cx))))
+                    .when(unlimited, |d| d.child(action("guard-go-free", "Continue without limits", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_on(true, cx)))))
+            })
+            .into_any_element()
+    }
+
+    /// The turn the guard stopped goes on: a prompt saying so, the limits off for it when `free`.
+    fn go_on(&mut self, free: bool, cx: &mut Context<Self>) {
+        if self.state != State::Ready {
+            return;
+        }
+        if free {
+            self.tell(ToService::Guard { sid: self.sid.clone(), off: true }, cx);
+        }
+        self.guarded = None;
+        self.send("Go on with the task where you stopped.".into(), cx);
+    }
+
     fn closed_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let info = self.hub_entity().and_then(|h| h.read(cx).sessions.iter().find(|i| i.sid == self.sid).cloned());
         let why = info.as_ref().map(|i| i.closed.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| "closed".into());
@@ -1985,6 +2232,80 @@ impl ChatView {
                 )
             })
             .into_any_element()
+    }
+
+    /// MACHINE, above SESSIONS: each machine's CPU, memory, swap and GPU load and temperatures, as its node samples
+    /// them (`sysmon.rs`); folded, a line a machine ("CPU 23% · RAM 78%"). None before any number came.
+    fn machine_section(&self, hub: &Entity<Hub>, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let h = hub.read(cx);
+        if h.stats.is_empty() {
+            return None;
+        }
+        // this machine first, then the machines reached in their order (one that isn't reached now shows
+        // nothing), then any one a machine reaches
+        let up = |m: &str| h.machines.iter().any(|i| i.name == m && i.state == crate::proto::Link::Up);
+        let mut order: Vec<(String, String)> = vec![];
+        if h.stats.contains_key("") {
+            order.push((String::new(), h.host.clone()));
+        }
+        for m in &h.machines {
+            if h.stats.contains_key(&m.name) && up(&m.name) {
+                order.push((m.name.clone(), m.name.clone()));
+            }
+        }
+        for k in h.stats.keys() {
+            if k.contains('/') && k.split('/').next().is_some_and(up) {
+                order.push((k.clone(), k.clone()));
+            }
+        }
+        if order.is_empty() {
+            return None;
+        }
+        let folded = h.machine_folded;
+        let named = order.len() > 1;
+        let mut col = v_flex().w_full().child(section_header("tree-machine", "MACHINE".into(), None, Some(folded)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            if let Some(h) = this.hub_entity() {
+                h.update(cx, |h, cx| {
+                    h.machine_folded = !h.machine_folded;
+                    cx.notify();
+                });
+            }
+            cx.notify();
+        })));
+        for (key, name) in order {
+            let Some(s) = h.stats.get(&key) else { continue };
+            let pct = |used: u64, total: u64| if total == 0 { 0.0 } else { used as f32 / total as f32 * 100.0 };
+            let ram = pct(s.mem_used, s.mem_total);
+            if folded {
+                col = col.child(
+                    h_flex()
+                        .h(px(20.))
+                        .pl(px(LINE_X + 8.))
+                        .pr(px(14.))
+                        .gap(px(6.))
+                        .text_size(px(11.5))
+                        .when(named, |d| d.child(div().flex_1().min_w_0().truncate().text_color(c(FG_DIM)).child(name.clone())))
+                        .child(div().text_color(c(load_color(s.cpu))).child(format!("CPU {:.0}%", s.cpu)))
+                        .child(div().text_color(c(FG_DIM)).child("·"))
+                        .child(div().text_color(c(load_color(ram))).child(format!("RAM {ram:.0}%"))),
+                );
+                continue;
+            }
+            if named {
+                col = col.child(h_flex().h(px(20.)).pl(px(LINE_X + 8.)).pr(px(14.)).text_size(px(11.5)).text_color(c(FG_MUTED)).child(div().flex_1().min_w_0().truncate().child(name.clone())));
+            }
+            let temp = |t: Option<f32>| t.map(|t| (format!("{t:.0}°C"), temp_color(t)));
+            col = col.child(load_row("CPU", s.cpu, temp(s.cpu_temp)));
+            col = col.child(load_row("RAM", ram, Some((crate::sysmon::used_of(s.mem_used, s.mem_total), FG_DIM))));
+            if s.swap_total > 0 {
+                col = col.child(load_row("SWAP", pct(s.swap_used, s.swap_total), Some((crate::sysmon::used_of(s.swap_used, s.swap_total), FG_DIM))));
+            }
+            if let Some(g) = s.gpu {
+                let extra = temp(s.gpu_temp).or_else(|| s.vram.map(|(u, t)| (crate::sysmon::used_of(u, t), FG_DIM)));
+                col = col.child(load_row("GPU", g, extra));
+            }
+        }
+        Some(col.into_any_element())
     }
 
     /// Chat or Trajectory, above the main pane; the empty part of the strip moves the window.
@@ -2238,16 +2559,29 @@ impl Render for ChatView {
         let fonts = fonts(cx);
         let ask_delete = self.ask_delete.clone().map(|(key, p, sub)| self.delete_dialog(key, p, sub, cx));
         let new_dialog = self.new_open.then(|| self.new_dialog(cx));
+        let find_dialog = self.find_open.then(|| self.find_dialog(cx));
         let tree = (!self.tree_hidden(cx)).then(|| self.tree(cx));
         let main = self.main_pane(cx);
+        // the tree as wide as it was last left (`winstate.rs`), kept when dragged; a resized window gives or takes
+        // the room from the conversation, as claude-sessions does
+        let tree_w = crate::winstate::get().tree;
+        let tree_panel = |tree: AnyElement| resizable_panel().fixed().size(px(tree_w)).size_range(px(crate::winstate::TREE_MIN)..px(crate::winstate::TREE_MAX)).child(tree);
+        let keep_tree = |state: &Entity<gpui_component::resizable::ResizableState>, _: &mut Window, cx: &mut App| {
+            if let Some(w) = state.read(cx).sizes().first() {
+                let w = f32::from(*w);
+                crate::winstate::update(|s| s.tree = w.clamp(crate::winstate::TREE_MIN, crate::winstate::TREE_MAX));
+            }
+        };
         let body = match (tree, self.inspector(cx)) {
             (Some(tree), Some(inspector)) => h_resizable("columns-3")
-                .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
+                .on_resize(keep_tree)
+                .child(tree_panel(tree))
                 .child(resizable_panel().child(main))
                 .child(resizable_panel().size(px(540.)).size_range(px(320.)..px(1100.)).child(inspector))
                 .into_any_element(),
             (Some(tree), None) => h_resizable("columns-2")
-                .child(resizable_panel().size(px(340.)).size_range(px(260.)..px(560.)).child(tree))
+                .on_resize(keep_tree)
+                .child(tree_panel(tree))
                 .child(resizable_panel().child(main))
                 .into_any_element(),
             (None, Some(inspector)) => h_resizable("columns-main")
@@ -2264,9 +2598,21 @@ impl Render for ChatView {
             .font_family(fonts.ui)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.5))
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let k = &e.keystroke;
-                if k.key == "escape" && this.new_open {
+                // ⌘K / ⌘J on macOS, Ctrl+Shift+K / J elsewhere (claude-sessions' keys)
+                let jump = if MAC { k.modifiers.platform && !k.modifiers.control } else { k.modifiers.control && k.modifiers.shift };
+                if k.key == "escape" && this.find_open {
+                    this.close_find(window, cx);
+                } else if k.key == "k" && jump {
+                    if this.find_open {
+                        this.close_find(window, cx);
+                    } else {
+                        this.open_find(window, cx);
+                    }
+                } else if k.key == "j" && jump {
+                    this.next_waiting(cx);
+                } else if k.key == "escape" && this.new_open {
                     this.new_open = false;
                     cx.notify();
                 } else if k.key == "escape" && this.ask_delete.is_some() {
@@ -2285,6 +2631,7 @@ impl Render for ChatView {
             .child(self.status_bar(cx))
             .when_some(ask_delete, |d, dialog| d.child(deferred(dialog).with_priority(3)))
             .when_some(new_dialog, |d, dialog| d.child(deferred(dialog).with_priority(3)))
+            .when_some(find_dialog, |d, dialog| d.child(deferred(dialog).with_priority(3)))
             .when(self.menu.is_some(), |d| {
                 // under the open menu (drawn above it): a click anywhere else closes it and does nothing more
                 d.child(
@@ -2336,6 +2683,51 @@ fn section_header(id: &'static str, label: String, badge: Option<(String, u32)>,
         .when_some(badge, |d, (text, color)| {
             d.child(div().mr(px(10.)).px(px(7.)).h(px(18.)).flex().items_center().rounded(px(9.)).bg(ca(color, 0.16)).text_size(px(11.)).text_color(c(color)).child(text))
         })
+}
+
+/// A load as the MACHINE section colours it: yellow from 60 %, red from 85 %.
+fn load_color(pct: f32) -> u32 {
+    if pct >= 85.0 {
+        DANGER
+    } else if pct >= 60.0 {
+        WAIT
+    } else {
+        ACCENT
+    }
+}
+
+/// A temperature's colour: yellow from 80 °C, red from 90 °C.
+fn temp_color(t: f32) -> u32 {
+    if t >= 90.0 {
+        DANGER
+    } else if t >= 80.0 {
+        WAIT
+    } else {
+        FG_DIM
+    }
+}
+
+/// One MACHINE row: the name, a bar, the percentage, and a temperature or used/total.
+fn load_row(label: &'static str, pct: f32, extra: Option<(String, u32)>) -> Div {
+    let pct = pct.clamp(0.0, 100.0);
+    h_flex()
+        .h(px(20.))
+        .pl(px(LINE_X + 8.))
+        .pr(px(14.))
+        .gap(px(8.))
+        .text_size(px(11.5))
+        .child(div().w(px(34.)).flex_none().text_color(c(FG_DIM)).child(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(40.))
+                .h(px(4.))
+                .rounded(px(2.))
+                .bg(ca(0xffffff, 0.08))
+                .child(div().h_full().rounded(px(2.)).w(gpui::relative(pct / 100.0)).bg(c(load_color(pct)))),
+        )
+        .child(div().w(px(36.)).flex_none().flex().justify_end().text_color(c(FG)).child(format!("{pct:.0}%")))
+        .child(div().w(px(70.)).flex_none().flex().justify_end().text_color(c(extra.as_ref().map_or(FG_DIM, |e| e.1))).child(extra.map(|e| e.0).unwrap_or_default()))
 }
 
 /// The hairline between two sections, across the tree's full width.
@@ -2531,7 +2923,7 @@ fn popover_at(trigger: impl IntoElement, menu: Option<Div>, corner: Corner) -> A
 
 /// How long ago an ISO 8601 time was ("2026-12-08T10:20:30.5+00:00", "…Z"): "5 min ago", "3 h ago",
 /// "yesterday", "4 days ago", or its date past a month.
-fn ago(iso: &str, now_ms: u64) -> Option<String> {
+pub(crate) fn ago(iso: &str, now_ms: u64) -> Option<String> {
     let ms = iso_ms(iso)?;
     let mins = now_ms.saturating_sub(ms) / 60_000;
     Some(match mins {
@@ -2545,7 +2937,7 @@ fn ago(iso: &str, now_ms: u64) -> Option<String> {
 }
 
 /// An ISO 8601 date-time with an offset (or Z, or none: UTC) in ms since the epoch.
-fn iso_ms(iso: &str) -> Option<u64> {
+pub(crate) fn iso_ms(iso: &str) -> Option<u64> {
     let num = |a: usize, b: usize| iso.get(a..b)?.parse::<i64>().ok();
     let (y, mo, d, h, mi, se) = (num(0, 4)?, num(5, 7)?, num(8, 10)?, num(11, 13)?, num(14, 16)?, num(17, 19).unwrap_or(0));
     // days from the civil date (Howard Hinnant's days_from_civil)

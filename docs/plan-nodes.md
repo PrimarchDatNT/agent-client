@@ -1,6 +1,6 @@
 # Plan: many agents, many machines, one interface
 
-Status: phases 0, 1 and 2 built 2026-12-19 (see their sections); phase 3 not started. Written 2026-12-14 with the user.
+Status: phases 0, 1 and 2 built 2026-12-19, phase 3 built 2026-12-20 (see their sections). Written 2026-12-14 with the user.
 "Open" items are still the user's to decide.
 
 ## The idea
@@ -216,7 +216,33 @@ The plan as written:
   minute, and after reconnecting the window has every event once, in order (added to the smoke test). Then once
   with a real machine on the tailnet.
 
-### 3. As good as claude-sessions
+### 3. As good as claude-sessions (built 2026-12-20)
+
+What was built, and how it differs from the plan below:
+- Protocol v7: `Stats { on }` asks the node for its machine's load, `FromService::Stats { machine, stats }` brings
+  it (a node passes on its machines' as `name` and `name/m`); `Guard { sid, off }` lifts the turn guard for a
+  session's next turn; `Event::Guarded(why)`. A v7 node sends neither to an older one.
+- The turn guard (`src/guard.rs`): limits per turn from `[guard]` in `agents.toml` (150 API calls, 20M input
+  tokens, 60 minutes by default), checked as events come (`Api`) and every 5 s (minutes). Past one the node
+  cancels the turn and records `Guarded`; the window shows why, with Continue and Continue without limits. API
+  calls and tokens come from Hermes's API trace: Claude Code and OpenClaw have only the minutes.
+- MACHINE (`src/sysmon.rs`, claude-sessions' without the process list): sampled by each node while wanted, the
+  Linux GPU from sysfs rather than sysinfo's Vulkan path (LLVM: 13 → 102 MB in the node).
+- ⌘K / Ctrl+Shift+K finds a session (`src/find.rs`); ⌘J / Ctrl+Shift+J goes to the next one waiting. The window
+  now focuses the composer of the session it switches to: a second ⌘J had nowhere to go.
+- Notifications titled "AGENT on MACHINE"; macOS posts its own (UserNotifications, claude-sessions' code), the
+  waiting count on the Dock / launcher icon.
+- Window place, size and tree width in `window.json` (`src/winstate.rs`); the tree keeps its width when the
+  window is resized (`fixed` panel).
+- Memory measured (README: Machines).
+- Checked: the guard on a node reached through another (a fake turn stopped at 6.0 s, again after one turn without
+  limits); shots of MACHINE with two machines, ⌘K (filtered, ↓, Enter opening the hp session), ⌘J twice, the
+  guard's bar and its button; a real window restored at a kept place and size, moved and resized by System
+  Events, its file written; `scripts/nodes-check.py` passed between two v7 nodes, and between a v7 node here and
+  the HP's v6 one. Not checked: a Mac notification and its click (they need the installed bundle), dragging the
+  tree's edge (written by the same code as the window's place).
+
+The plan as written:
 
 - Running / Waiting pills, Ctrl+Shift+J to the next session waiting, Ctrl+Shift+K search across machines.
 - A MACHINE panel per node (CPU, RAM, GPU), sampled by each node and sent up.

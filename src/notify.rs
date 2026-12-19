@@ -1,6 +1,13 @@
-//! Desktop notifications on Linux: a session that starts waiting for a permission answer, or that finished a
-//! turn, pings the user when the window is closed or not focused; clicking the notification shows the window
-//! on that session. Sent from the window app, never from the service (the service may run on another machine).
+//! Desktop notifications: a session that starts waiting for a permission answer, or that finished a turn, pings
+//! the user when the window is closed or not focused, naming the machine it runs on; clicking the notification
+//! shows the window on that session, whichever machine it is on. Sent from the window app, never from the
+//! service (the service may run on another machine). The app's icon carries how many sessions wait: the Dock
+//! badge on macOS, the Unity launcher count on Linux (KDE's task manager and Dash to Dock show it).
+//!
+//! macOS: the app posts its own notifications (UserNotifications, claude-sessions' way), so they carry its name
+//! and icon and a click comes back here; macOS asks once whether to allow them. Without a bundle (the bare
+//! binary, `cargo run`) they go through osascript, and a click doesn't reach the app. Linux: notify-send with a
+//! default action, which is what clicking the notification sends.
 //!
 //! `decide` is the whole "when to notify" rule, pure: it is what the unit tests pin down.
 
@@ -58,18 +65,155 @@ fn clicked(sid: String) {
     crate::tray::ask(crate::tray::Ask::Show);
 }
 
-/// A notification for session `sid`; clicking it asks the app to show the window on that session.
-pub fn send(sid: String, body: String) {
-    let title = "Agent client".to_string();
+/// Once, as the window app starts (not the service, a probe or a screenshot: on macOS the first run asks for
+/// permission).
+pub fn init() {
+    #[cfg(target_os = "macos")]
+    mac::init();
+}
+
+/// The title of a session's notification: its agent and the machine it runs on ("Hermes on hp").
+pub fn title(agent: &str, machine: &str) -> String {
+    if machine.is_empty() { agent.to_string() } else { format!("{agent} on {machine}") }
+}
+
+/// A notification for session `sid`; clicking it asks the app to show the window on that session. A newer one
+/// for the same session replaces it (macOS).
+pub fn send(sid: String, title: String, body: String) {
+    #[cfg(target_os = "macos")]
+    if mac::send(&sid, &title, &body) {
+        return;
+    }
     // its own thread: notify-send waits for the click, and every child is waited for (no zombies)
-    std::thread::spawn(move || match notify_send(&title, &body) {
-        Reply::Clicked => clicked(sid),
-        // a notify-send without actions (libnotify before 0.7.10): just the notification
-        Reply::Unsupported => {
-            let _ = quiet("notify-send").args(NOTIFY_BASE).args(["--", &title, &body]).status();
+    std::thread::spawn(move || {
+        if cfg!(target_os = "macos") {
+            // title and body as arguments, never inside the script text
+            let script = ["-e", "on run argv", "-e", "display notification (item 2 of argv) with title (item 1 of argv)", "-e", "end run"];
+            let _ = quiet("osascript").args(script).args([&title, &body]).status();
+            return;
         }
-        Reply::Closed | Reply::Gone => {}
+        match notify_send(&title, &body) {
+            Reply::Clicked => clicked(sid),
+            // a notify-send without actions (libnotify before 0.7.10): just the notification
+            Reply::Unsupported => {
+                let _ = quiet("notify-send").args(NOTIFY_BASE).args(["--", &title, &body]).status();
+            }
+            Reply::Closed | Reply::Gone => {}
+        }
     });
+}
+
+/// How many sessions wait for an answer, on the app's icon; 0 hides it. Called when it changes, on the UI thread.
+pub fn set_badge(n: usize) {
+    #[cfg(target_os = "macos")]
+    mac::set_badge(n);
+    #[cfg(target_os = "linux")]
+    linux::set_badge(n);
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    use zbus::zvariant::Value;
+
+    /// com.canonical.Unity.LauncherEntry from a connection kept open: KDE drops the count when its sender leaves
+    /// the bus, so a one-shot `gdbus emit` would clear it at once
+    pub fn set_badge(n: usize) {
+        static BUS: OnceLock<Option<zbus::blocking::Connection>> = OnceLock::new();
+        let Some(bus) = BUS.get_or_init(|| zbus::blocking::Connection::session().ok()) else { return };
+        let props: HashMap<&str, Value> = HashMap::from([("count", Value::I64(n as i64)), ("count-visible", Value::Bool(n > 0))]);
+        let _ = bus.emit_signal(
+            None::<&str>,
+            "/com/canonical/unity/launcherentry/agent_client",
+            "com.canonical.Unity.LauncherEntry",
+            "Update",
+            &("application://agent-client.desktop", props),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use block2::{DynBlock, RcBlock};
+    use objc2::rc::Retained;
+    use objc2::runtime::{Bool, NSObject, NSObjectProtocol, ProtocolObject};
+    use objc2::{AllocAnyThread, MainThreadMarker, define_class, msg_send};
+    use objc2_app_kit::NSApplication;
+    use objc2_foundation::{NSBundle, NSError, NSString};
+    use objc2_user_notifications::{
+        UNAuthorizationOptions, UNMutableNotificationContent, UNNotification, UNNotificationPresentationOptions, UNNotificationRequest,
+        UNNotificationResponse, UNUserNotificationCenter, UNUserNotificationCenterDelegate,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// the app runs from its bundle and posts notifications itself
+    static OWN: AtomicBool = AtomicBool::new(false);
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "AgentClientNotificationDelegate"]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl UNUserNotificationCenterDelegate for Delegate {
+            /// shown while the app is in front too: `decide` already left out what the window shows
+            #[unsafe(method(userNotificationCenter:willPresentNotification:withCompletionHandler:))]
+            fn will_present(
+                &self,
+                _center: &UNUserNotificationCenter,
+                _notification: &UNNotification,
+                done: &DynBlock<dyn Fn(UNNotificationPresentationOptions)>,
+            ) {
+                done.call((UNNotificationPresentationOptions::Banner | UNNotificationPresentationOptions::List,));
+            }
+
+            /// clicked: macOS brings the app forward, the app shows the session
+            #[unsafe(method(userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:))]
+            fn did_receive(&self, _center: &UNUserNotificationCenter, response: &UNNotificationResponse, done: &DynBlock<dyn Fn()>) {
+                let id = response.notification().request().identifier().to_string();
+                if let Some(sid) = id.strip_prefix("session-") {
+                    super::clicked(sid.to_string());
+                }
+                done.call(());
+            }
+        }
+    );
+
+    pub fn init() {
+        // UNUserNotificationCenter throws (the app aborts) in a process without a bundle identifier
+        if NSBundle::mainBundle().bundleIdentifier().is_none() {
+            return;
+        }
+        let center = UNUserNotificationCenter::currentNotificationCenter();
+        let delegate: Retained<Delegate> = unsafe { msg_send![super(Delegate::alloc().set_ivars(())), init] };
+        center.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+        // the center holds its delegate weakly: this one lives as long as the app
+        std::mem::forget(delegate);
+        center.requestAuthorizationWithOptions_completionHandler(UNAuthorizationOptions::Alert, &RcBlock::new(|_ok: Bool, _err: *mut NSError| {}));
+        OWN.store(true, Ordering::Relaxed);
+    }
+
+    /// false when the app can't post its own (no bundle): the caller falls back to osascript
+    pub fn send(sid: &str, title: &str, body: &str) -> bool {
+        if !OWN.load(Ordering::Relaxed) {
+            return false;
+        }
+        let content = UNMutableNotificationContent::new();
+        content.setTitle(&NSString::from_str(title));
+        content.setBody(&NSString::from_str(body));
+        let id = NSString::from_str(&format!("session-{sid}"));
+        let request = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &content, None);
+        UNUserNotificationCenter::currentNotificationCenter().addNotificationRequest_withCompletionHandler(&request, None);
+        true
+    }
+
+    pub fn set_badge(n: usize) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let label = (n > 0).then(|| NSString::from_str(&n.to_string()));
+        NSApplication::sharedApplication(mtm).dockTile().setBadgeLabel(label.as_deref());
+    }
 }
 
 /// How long a click on a notification still shows the window. notify-send -A waits for the click or the
