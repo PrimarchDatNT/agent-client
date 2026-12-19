@@ -16,8 +16,9 @@ use std::time::Duration;
 use gpui::prelude::*;
 use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 
+use crate::acp::PastSession;
 use crate::icons::Folder;
-use crate::proto::{FromService, SessionInfo, Status, ToService, VERSION};
+use crate::proto::{AgentDef, Caps, FromService, SessionInfo, Status, Suggestion, ToService, VERSION};
 use crate::style::*;
 use crate::ui::ChatView;
 
@@ -61,8 +62,10 @@ async fn yield_now() {
 
 pub struct Hub {
     target: Target,
-    /// the agent command of new sessions, as the service's machine runs it
+    /// the agent command of new sessions, as the service's machine runs it (empty: the service's choice)
     agent: Vec<String>,
+    /// one of the service's agents (`AgentDef::id`) for new sessions, in place of `agent` (`--agent`)
+    pub agent_id: String,
     /// the command as given (with its ssh part): folders are listed through it
     launch: Vec<String>,
     /// the folder of a new session when none is selected
@@ -90,17 +93,45 @@ pub struct Hub {
     pub sessions_folded: bool,
     /// the tree hidden (Ctrl+Shift+B), the main pane across the window
     pub tree_hidden: bool,
-    /// the agent's sessions as it last listed them (ACP `session/list`, logged in a session as `Event::Past`;
-    /// None until then), why it couldn't, a list asked for and not come yet, and when it was asked for
-    pub past: Option<Vec<crate::acp::PastSession>>,
-    pub past_error: String,
-    pub past_pending: bool,
-    past_asked: Option<std::time::Instant>,
-    /// HISTORY sessions being deleted (their ids), `hermes sessions delete` still running for them
+    /// each agent's past sessions, by `SessionInfo::agent_key`
+    pub past: std::collections::BTreeMap<String, Past>,
+    /// HISTORY sessions being deleted (their ids), their agent still at it
     pub deleting: std::collections::HashSet<String>,
+    /// the agents the service runs (its Hello), the first one its default; none from a service before v5
+    pub agents: Vec<AgentDef>,
+    /// the new-session dialog's rows: the input they are for, the rows, whether the input names a folder
+    pub folder_rows: Option<(String, Vec<Suggestion>, bool)>,
+    /// the input the last rows were asked for
+    folders_asked: String,
     /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
     pub history_folded: bool,
     pub history_all: bool,
+}
+
+/// One agent's past sessions as it last listed them (ACP `session/list`, logged in one of its sessions as
+/// `Event::Past`), and how to open or delete one.
+pub struct Past {
+    pub label: String,
+    /// its driver (`AgentDef::kind`)
+    pub kind: String,
+    /// its `AgentDef::id` and command, for a `New` that opens one of them again
+    pub agent_id: String,
+    pub command: Vec<String>,
+    pub caps: Caps,
+    /// None until listed
+    pub list: Option<Vec<PastSession>>,
+    pub error: String,
+    /// asked and not come yet
+    pub pending: bool,
+    asked: Option<std::time::Instant>,
+}
+
+#[cfg(feature = "shot")]
+impl Past {
+    /// For screenshots: an agent's list, as if it had come.
+    pub fn listed(label: &str, agent_id: &str, caps: Caps, list: Vec<PastSession>) -> Past {
+        Past { label: label.into(), kind: agent_id.into(), agent_id: agent_id.into(), command: vec![], caps, list: Some(list), error: String::new(), pending: false, asked: None }
+    }
 }
 
 /// What tells builds apart: the file's inode and mtime (an install replaces the file).
@@ -187,6 +218,7 @@ impl Hub {
         Self {
             target,
             agent,
+            agent_id: String::new(),
             launch,
             cwd,
             host,
@@ -204,11 +236,11 @@ impl Hub {
             service_version: 0,
             sessions_folded: false,
             tree_hidden: false,
-            past: None,
-            past_error: String::new(),
-            past_pending: false,
-            past_asked: None,
+            past: Default::default(),
             deleting: Default::default(),
+            agents: vec![],
+            folder_rows: None,
+            folders_asked: String::new(),
             history_folded: false,
             history_all: false,
         }
@@ -239,6 +271,7 @@ impl Hub {
         Self {
             target: Target::Local,
             agent: vec![],
+            agent_id: String::new(),
             launch: vec![],
             cwd: String::new(),
             host: host.to_string(),
@@ -256,10 +289,10 @@ impl Hub {
             service_version: crate::proto::VERSION,
             sessions_folded: false,
             tree_hidden: false,
-            past: None,
-            past_error: String::new(),
-            past_pending: false,
-            past_asked: None,
+            past: Default::default(),
+            agents: vec![],
+            folder_rows: None,
+            folders_asked: String::new(),
             deleting: Default::default(),
             history_folded: false,
             history_all: false,
@@ -277,77 +310,139 @@ impl Hub {
         cx.notify();
     }
 
-    /// A new session, in the selected one's folder.
+    /// The command of the window's agent: its own (`-- AGENT COMMAND`), else none for the service to choose
+    /// (`--agent`, else its first agent); a service before v5 lists no agents and runs Hermes.
+    fn own_agent(&self) -> Vec<String> {
+        if self.agent.is_empty() && self.service_version < 5 { vec!["hermes-acp".into()] } else { self.agent.clone() }
+    }
+
+    /// A new session of the window's agent, in the selected one's folder.
     pub fn new_session(&mut self, cx: &mut Context<Self>) {
         let cwd = self.selected.as_ref().and_then(|s| self.sessions.iter().find(|i| &i.sid == s)).map_or(self.cwd.clone(), |i| i.cwd.clone());
         self.asked_new = true;
-        self.send(ToService::New { agent: self.agent.clone(), cwd, load: String::new(), title: String::new() });
+        self.send(ToService::New { agent: self.own_agent(), cwd, load: String::new(), title: String::new(), id: self.agent_id.clone() });
         cx.notify();
     }
 
-    /// One of the agent's sessions opened again, its history replayed into a new session of the service; the
-    /// one open already is selected instead.
-    pub fn open_past(&mut self, past: &crate::acp::PastSession, cx: &mut Context<Self>) {
-        if let Some(sid) = self.sessions.iter().find(|i| i.acp == past.id && i.status != Status::Closed).map(|i| i.sid.clone()) {
+    /// A new session of one of the service's agents (`AgentDef::id`; none: the window's own), in `cwd` (`~` is
+    /// the home where the service runs).
+    pub fn start(&mut self, agent_id: &str, cwd: &str, cx: &mut Context<Self>) {
+        let agent = self.agents.iter().find(|d| d.id == agent_id).map_or_else(|| self.own_agent(), |d| d.command.clone());
+        // a service before v5 knows no `~`: the home, when a listed folder told it
+        let mut cwd = cwd.trim().to_string();
+        if self.service_version < 5
+            && let Some(home) = self.folders.values().flatten().map(|f| f.home.clone()).find(|h| !h.is_empty())
+        {
+            cwd = crate::agents::expand(&cwd, std::path::Path::new(&home));
+        }
+        self.asked_new = true;
+        self.send(ToService::New { agent, cwd, load: String::new(), title: String::new(), id: agent_id.to_string() });
+        cx.notify();
+    }
+
+    /// The session folders this window knows, newest first: the sessions', then the agents' past ones.
+    pub fn recent_folders(&self) -> Vec<String> {
+        let mut sessions: Vec<&SessionInfo> = self.sessions.iter().collect();
+        sessions.sort_by_key(|s| std::cmp::Reverse(s.last));
+        let mut past: Vec<&PastSession> = self.past.values().filter_map(|p| p.list.as_ref()).flatten().collect();
+        past.sort_by(|a, b| b.updated.cmp(&a.updated));
+        let mut out: Vec<String> = vec![];
+        for cwd in sessions.iter().map(|s| &s.cwd).chain(past.iter().map(|p| &p.cwd)) {
+            if !cwd.is_empty() && !out.contains(cwd) {
+                out.push(cwd.clone());
+            }
+        }
+        out
+    }
+
+    /// The new-session dialog's rows for `input`, from the service's machine (`FromService::Folders`); a
+    /// service before v5 lists none: the recent folders that contain it, here.
+    pub fn ask_folders(&mut self, input: &str, cx: &mut Context<Self>) {
+        self.folders_asked = input.to_string();
+        let recent = self.recent_folders();
+        if self.service_version >= 5 {
+            self.send(ToService::Folders { input: input.to_string(), recent });
+            return;
+        }
+        let word = input.trim().to_lowercase();
+        let list = recent.into_iter().filter(|p| p.to_lowercase().contains(&word)).map(|path| Suggestion { path, recent: true }).collect();
+        self.folder_rows = Some((input.to_string(), list, !input.trim().is_empty()));
+        cx.notify();
+    }
+
+    /// One of an agent's past sessions opened again, its history replayed into a new session of the service;
+    /// the one open already is selected instead.
+    pub fn open_past(&mut self, key: &str, past: &PastSession, cx: &mut Context<Self>) {
+        let open = |i: &SessionInfo| i.status != Status::Closed && !i.acp.is_empty() && crate::agents::Kind::of(&i.kind).same_session(&past.id, &i.acp);
+        if let Some(sid) = self.sessions.iter().find(|i| open(i)).map(|i| i.sid.clone()) {
             self.select(&sid, cx);
             return;
         }
+        let (agent, id) = self.past.get(key).map_or_else(|| (self.own_agent(), String::new()), |p| (p.command.clone(), p.agent_id.clone()));
         self.asked_new = true;
-        self.send(ToService::New { agent: self.agent.clone(), cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone() });
+        self.send(ToService::New { agent, cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone(), id });
         cx.notify();
     }
 
-    /// Deletes one of the agent's past sessions for good, as claude-sessions deletes a recent one: `hermes sessions
-    /// delete --yes ID` on the agent's machine (here, or through the agent's ssh as folders are listed), then its
-    /// row goes; what went wrong shows in HISTORY. ACP has no way to delete a session, and the service needn't
-    /// know: an older service is fine.
-    pub fn delete_past(&mut self, past: &crate::acp::PastSession, cx: &mut Context<Self>) {
+    /// An open session of the agent `key` (not closed: its connection is up), through which its past sessions are
+    /// listed and deleted.
+    fn through(&self, key: &str) -> Option<String> {
+        self.sessions.iter().filter(|s| s.agent_key() == key && s.status != Status::Closed && !s.acp.is_empty()).max_by_key(|s| s.last).map(|s| s.sid.clone())
+    }
+
+    /// Deletes one of an agent's past sessions for good, as claude-sessions deletes a recent one, by the agent on
+    /// its machine (`ToService::DeletePast`: Hermes through its CLI, others over ACP); the row goes when it is
+    /// done (`Event::Deleted`), what went wrong shows in HISTORY.
+    pub fn delete_past(&mut self, key: &str, past: &PastSession, cx: &mut Context<Self>) {
         let title = if past.title.trim().is_empty() { "Untitled".to_string() } else { past.title.clone() };
-        let Some(cli) = crate::daemon::hermes_cli(&self.launch).map(crate::daemon::resolve) else {
-            self.past_error = format!("“{title}” wasn't deleted: only Hermes sessions can be deleted from here.");
+        let Some(entry) = self.past.get_mut(key) else { return };
+        let Some(sid) = self.sessions.iter().filter(|s| s.agent_key() == key && s.status != Status::Closed && !s.acp.is_empty()).max_by_key(|s| s.last).map(|s| s.sid.clone()) else {
+            entry.error = format!("“{title}” wasn't deleted: open a {} session first.", entry.label);
             cx.notify();
             return;
         };
-        // the id goes through a remote shell as it is
-        if !safe_id(&past.id) {
-            self.past_error = format!("“{title}” wasn't deleted: its id has characters a shell would read ({}).", past.id);
-            cx.notify();
-            return;
-        }
-        let id = past.id.clone();
-        self.deleting.insert(id.clone());
+        self.deleting.insert(past.id.clone());
+        self.send(ToService::DeletePast { sid, id: past.id.clone() });
         cx.notify();
-        let run = {
-            let id = id.clone();
-            cx.background_executor().spawn(async move { crate::daemon::run_cli(&cli, &["sessions", "delete", "--yes", &id]) })
-        };
-        cx.spawn(async move |this, cx| {
-            let result = run.await;
-            let _ = this.update(cx, |h, cx| {
-                h.deleting.remove(&id);
-                match result {
-                    Ok(_) => {
-                        if let Some(list) = h.past.as_mut() {
-                            list.retain(|p| p.id != id);
-                        }
-                    }
-                    Err(e) => h.past_error = format!("“{title}” wasn't deleted: {e}"),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
-    /// Asks for the agent's sessions through session `sid`: at most every 30 s unless `force`d.
+    /// Asks for the past sessions of session `sid`'s agent, through it: at most every 30 s unless `force`d.
     pub fn want_past(&mut self, sid: &str, force: bool) {
         const EVERY: Duration = Duration::from_secs(30);
-        if self.service_version < 3 || (!force && self.past_asked.is_some_and(|t| t.elapsed() < EVERY)) {
+        let Some(info) = self.sessions.iter().find(|s| s.sid == sid) else { return };
+        let caps = info.caps();
+        if self.service_version < 3 || !caps.list || info.status == Status::Closed {
             return;
         }
-        self.past_asked = Some(std::time::Instant::now());
-        self.past_pending = true;
+        let key = info.agent_key();
+        let entry = self.past.entry(key).or_insert_with(|| Past {
+            label: info.label(),
+            kind: info.kind.clone(),
+            agent_id: info.agent_id.clone(),
+            command: info.agent.clone(),
+            caps,
+            list: None,
+            error: String::new(),
+            pending: false,
+            asked: None,
+        });
+        entry.caps = caps;
+        if !force && entry.asked.is_some_and(|t| t.elapsed() < EVERY) {
+            return;
+        }
+        entry.asked = Some(std::time::Instant::now());
+        entry.pending = true;
         self.send(ToService::Past { sid: sid.to_string() });
+    }
+
+    /// Every agent's past sessions listed again (HISTORY's Refresh).
+    pub fn refresh_past(&mut self) {
+        let keys: Vec<String> = self.sessions.iter().map(|s| s.agent_key()).collect();
+        for key in keys {
+            if let Some(sid) = self.through(&key) {
+                self.want_past(&sid, true);
+            }
+        }
     }
 
     pub fn close_session(&self, sid: &str) {
@@ -359,7 +454,7 @@ impl Hub {
     pub fn continue_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(info) = self.sessions.iter().find(|s| s.sid == sid && !s.acp.is_empty()).cloned() else { return };
         self.asked_new = true;
-        self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title });
+        self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title, id: info.agent_id });
         self.send(ToService::Close { sid: sid.to_string() });
         cx.notify();
     }
@@ -379,7 +474,10 @@ impl Hub {
                 self.out = None;
                 self.conn = Conn::Down(why);
             }
-            Incoming::Msg(FromService::Hello { version, .. }) => self.service_version = version,
+            Incoming::Msg(FromService::Hello { version, agents, .. }) => {
+                self.service_version = version;
+                self.agents = agents;
+            }
             Incoming::Msg(FromService::Sessions { mut list }) => {
                 let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
@@ -391,7 +489,7 @@ impl Hub {
                 // as when the window opens
                 if list.iter().all(|s| s.status == Status::Closed) && !self.listed && !self.asked_new {
                     self.asked_new = true;
-                    self.send(ToService::New { agent: self.agent.clone(), cwd: self.cwd.clone(), load: String::new(), title: String::new() });
+                    self.send(ToService::New { agent: self.own_agent(), cwd: self.cwd.clone(), load: String::new(), title: String::new(), id: self.agent_id.clone() });
                 }
                 self.listed = true;
                 for s in &list {
@@ -421,13 +519,28 @@ impl Hub {
             Incoming::Msg(FromService::Event { sid, seq, at, ev }) => {
                 // the agent's sessions, for the tree's HISTORY: listed again once a session opens and after its
                 // turns (now and then), through that session's connection
+                let key = self.sessions.iter().find(|s| s.sid == sid).map(|s| s.agent_key());
                 match &*ev {
                     crate::acp::Event::Past { list, error } => {
-                        self.past = Some(list.clone());
-                        self.past_error = error.clone();
-                        self.past_pending = false;
+                        if let Some(p) = key.and_then(|k| self.past.get_mut(&k)) {
+                            p.list = Some(list.clone());
+                            p.error = error.clone();
+                            p.pending = false;
+                        }
                         for p in list {
                             self.list_folder(&p.cwd, cx);
+                        }
+                    }
+                    crate::acp::Event::Deleted { id, error } => {
+                        self.deleting.remove(id);
+                        if let Some(p) = key.and_then(|k| self.past.get_mut(&k)) {
+                            if error.is_empty() {
+                                if let Some(list) = p.list.as_mut() {
+                                    list.retain(|x| &x.id != id);
+                                }
+                            } else {
+                                p.error = format!("It wasn't deleted: {error}");
+                            }
                         }
                     }
                     crate::acp::Event::Ready { .. } | crate::acp::Event::TurnEnded(_) => self.want_past(&sid, false),
@@ -454,6 +567,12 @@ impl Hub {
             Incoming::Msg(FromService::TrafficEnd { sid }) => {
                 if let Some(v) = self.views.get(&sid) {
                     v.update(cx, |v, cx| v.traffic_end(cx));
+                }
+            }
+            Incoming::Msg(FromService::Folders { input, list, dir }) => {
+                // rows for what is in the field now, not for what was typed before it
+                if input == self.folders_asked {
+                    self.folder_rows = Some((input, list, dir));
                 }
             }
             Incoming::Msg(FromService::Err { msg }) => eprintln!("agent-client: the service says: {msg}"),
@@ -642,24 +761,6 @@ fn open(target: &Target, ssh_said: Arc<std::sync::Mutex<String>>) -> Result<Tran
                 });
             }
             Ok((Box::new(stdout), Box::new(stdin), Some(child)))
-        }
-    }
-}
-
-/// An agent session id that passes through a remote shell as it is: letters, digits and `._-` ("local-3bc9…",
-/// "20261210_101500_ab12").
-fn safe_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 200 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn only_plain_ids_go_to_the_shell() {
-        assert!(super::safe_id("local-3bc9121d4977f10e61af5ff6e292eef83090f6fdf3287a0a65be15078465601a"));
-        assert!(super::safe_id("20261210_101500_ab12"));
-        for bad in ["", "-rf", "a b", "a;rm -rf ~", "$(id)", "x'y"] {
-            assert!(!super::safe_id(bad), "{bad}");
         }
     }
 }

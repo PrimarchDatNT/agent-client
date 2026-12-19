@@ -1,4 +1,4 @@
-//! The agent connection: spawns the agent command (`hermes-acp`, or `ssh hp hermes-acp`), speaks ACP v1 over
+//! The agent connection: spawns the agent command (`hermes-acp`, `claude-agent-acp`, `ssh hp hermes-acp`), speaks ACP v1 over
 //! its stdio on a thread of its own, and talks to the UI through two channels. Every raw JSON-RPC line in both
 //! directions (and the agent's stderr) is passed on too, for the trace view.
 
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ConfigOptionUpdate, ContentBlock, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
+    CancelNotification, ConfigOptionUpdate, ContentBlock, DeleteSessionRequest, Implementation, InitializeRequest, ListSessionsRequest, LoadSessionRequest,
     NewSessionRequest,
     PermissionOptionId, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
     SelectedPermissionOutcome, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, TextContent,
@@ -18,6 +18,8 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::{AcpAgent, Agent, LineDirection, Responder, V1};
 use async_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+
+use crate::agents::Kind;
 
 /// Which way a raw line went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,8 +37,18 @@ pub enum Dir {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Event {
     Trace(Dir, String),
-    /// initialized and a session is open
-    Ready { agent: String, session: String },
+    /// initialized and a session is open; what its `initialize` says it does besides: list its sessions
+    /// (`session/list`), open one again (`session/load`), delete one (`session/delete`)
+    Ready {
+        agent: String,
+        session: String,
+        #[serde(default)]
+        list: bool,
+        #[serde(default)]
+        load: bool,
+        #[serde(default)]
+        delete: bool,
+    },
     Update(SessionUpdate),
     /// the agent asks before a tool call; answer with `Command::Permission(id, ..)`
     Permission { id: u64, request: RequestPermissionRequest },
@@ -65,6 +77,12 @@ pub enum Event {
         #[serde(default)]
         error: String,
     },
+    /// one of the agent's past sessions deleted for good (`proto::ToService::DeletePast`), or why it wasn't
+    Deleted {
+        id: String,
+        #[serde(default)]
+        error: String,
+    },
 }
 
 /// One of the agent's sessions, open or not, that `session/load` can open again with its history.
@@ -89,19 +107,21 @@ pub enum Command {
     SetConfig(String, String),
     /// the agent's sessions, answered with `Event::Past`
     ListPast,
+    /// one of them deleted (ACP `session/delete`), answered with `Event::Deleted`
+    Delete(String),
 }
 
 type Pending = Arc<Mutex<HashMap<u64, Responder<RequestPermissionResponse, V1>>>>;
 
-/// Starts the connection on its own thread; it runs until `commands` closes or the agent exits. With
-/// `api_trace`, the session's model API trace is followed too once the session is open. With `load`, the agent's
-/// session of that id is opened again (ACP `session/load`: the agent replays its history as updates) instead of a
-/// new one.
-pub fn spawn(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) {
+/// Starts the connection on its own thread; it runs until `commands` closes or the agent exits. Once the session
+/// is open, what its kind runs beside it starts too (`Kind::beside`: Hermes's model API trace, with
+/// `api_trace`). With `load`, the agent's session of that id is opened again (ACP `session/load`: the agent
+/// replays its history as updates) instead of a new one.
+pub fn spawn(args: Vec<String>, kind: Kind, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) {
     std::thread::Builder::new()
         .name("acp".into())
         .spawn(move || {
-            let end = match futures::executor::block_on(run(args, cwd, load, api_trace, events.clone(), commands)) {
+            let end = match futures::executor::block_on(run(args, kind, cwd, load, api_trace, events.clone(), commands)) {
                 Ok(()) => "closed".to_string(),
                 Err(e) => e.to_string(),
             };
@@ -110,9 +130,10 @@ pub fn spawn(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: b
         .expect("acp thread");
 }
 
-async fn run(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) -> anyhow::Result<()> {
+#[allow(clippy::too_many_arguments)]
+async fn run(args: Vec<String>, kind: Kind, cwd: PathBuf, load: Option<String>, api_trace: bool, events: Sender<Event>, commands: Receiver<Command>) -> anyhow::Result<()> {
     let tx = events.clone();
-    let follow = api_trace.then(|| args.clone());
+    let command = args.clone();
     let agent = AcpAgent::from_args(args)?.with_debug(move |line: &str, dir: LineDirection| {
         let dir = match dir {
             LineDirection::Stdin => Dir::Out,
@@ -162,10 +183,12 @@ async fn run(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: b
                     (opened.session_id, opened.config_options)
                 }
             };
+            let caps = &init.agent_capabilities;
+            let (list, load, delete) = (caps.session_capabilities.list.is_some(), caps.load_session, caps.session_capabilities.delete.is_some());
             let agent = init.agent_info.map(|a| a.name).unwrap_or_else(|| "agent".into());
             // dropped with this future, when the session closes or the agent exits
-            let _trace = follow.as_ref().and_then(|args| crate::api::follow(args, &session.to_string(), events.clone()));
-            let _ = events.send(Event::Ready { agent, session: session.to_string() }).await;
+            let _beside = kind.beside(&command, &session.to_string(), api_trace, events.clone());
+            let _ = events.send(Event::Ready { agent, session: session.to_string(), list, load, delete }).await;
             // the session's config options come with it (Hermes sends its first update only after a prompt):
             // logged as that update, so the pickers show from the start
             if let Some(options) = options.filter(|o| !o.is_empty()) {
@@ -209,6 +232,17 @@ async fn run(args: Vec<String>, cwd: PathBuf, load: Option<String>, api_trace: b
                         let (cx2, ev) = (cx.clone(), events.clone());
                         cx.spawn(async move {
                             let _ = ev.send(list_past(&cx2).await).await;
+                            Ok(())
+                        })?;
+                    }
+                    Command::Delete(id) => {
+                        let (cx2, ev) = (cx.clone(), events.clone());
+                        cx.spawn(async move {
+                            let error = match cx2.send_request(DeleteSessionRequest::new(id.clone())).block_task().await {
+                                Ok(_) => String::new(),
+                                Err(e) => e.to_string(),
+                            };
+                            let _ = ev.send(Event::Deleted { id, error }).await;
                             Ok(())
                         })?;
                     }

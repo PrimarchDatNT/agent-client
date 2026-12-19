@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -31,6 +31,10 @@ pub enum ToService {
         load: String,
         #[serde(default)]
         title: String,
+        /// one of the agents the service's Hello lists (`AgentDef::id`): its command, in place of `agent`,
+        /// which an older service runs (v5). A `cwd` starting with `~` is under the home there (v5)
+        #[serde(default)]
+        id: String,
     },
     /// the agent's sessions (ACP `session/list`) through this session's connection, logged in it as
     /// `Event::Past` (v3)
@@ -57,12 +61,28 @@ pub enum ToService {
         #[serde(default)]
         set: Vec<(String, String)>,
     },
+    /// one of the agent's past sessions deleted for good (`Caps::delete`), by the agent of session `sid`:
+    /// logged in it as `Event::Deleted` (v5)
+    DeletePast { sid: String, id: String },
+    /// folders for the new-session field, from the service's machine: answered with `Folders` (v5). `recent`:
+    /// the session folders the window knows, newest first
+    Folders {
+        input: String,
+        #[serde(default)]
+        recent: Vec<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
 pub enum FromService {
-    Hello { version: u32, pid: u32 },
+    /// `agents`: the agents this service runs, the first one the default (v5)
+    Hello {
+        version: u32,
+        pid: u32,
+        #[serde(default)]
+        agents: Vec<AgentDef>,
+    },
     /// every session the service holds, sent after Hello and whenever one changes
     Sessions { list: Vec<SessionInfo> },
     /// `at`: when the service logged it, in ms since the epoch
@@ -77,7 +97,59 @@ pub enum FromService {
     /// the window: they go to its traffic panel), then `TrafficEnd` (v4)
     Traffic { sid: String, upto: u64 },
     TrafficEnd { sid: String },
+    /// what to list under the new-session field for `input` (`folders.rs`), and whether `input` names a folder
+    /// there (v5)
+    Folders {
+        input: String,
+        list: Vec<Suggestion>,
+        #[serde(default)]
+        dir: bool,
+    },
     Err { msg: String },
+}
+
+/// One of the agents a service runs (`agents.rs`): from its `agents.toml`, else found on its PATH (v5).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct AgentDef {
+    /// "hermes", "claude", "openclaw", or the toml's own
+    pub id: String,
+    /// "Hermes", "Claude Code"
+    pub label: String,
+    /// which driver runs it: "hermes", "claude", "openclaw", or empty (ACP alone)
+    #[serde(default)]
+    pub kind: String,
+    /// as the service's machine runs it
+    pub command: Vec<String>,
+}
+
+/// What a session's agent has besides prompts, so the window shows only what applies (v5).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Caps {
+    /// its model API calls are followed (Hermes's api-trace plugin): the API CALLS section
+    #[serde(default)]
+    pub api_trace: bool,
+    /// settings on its machine the window can change (Hermes's automatic compaction): the compact menu
+    #[serde(default)]
+    pub settings: bool,
+    /// it lists its past sessions (ACP `session/list`): HISTORY
+    #[serde(default)]
+    pub list: bool,
+    /// it opens one again with its history (ACP `session/load`): HISTORY's rows, Continue
+    #[serde(default)]
+    pub load: bool,
+    /// it deletes one of them for good: HISTORY's trash button
+    #[serde(default)]
+    pub delete: bool,
+}
+
+/// A row under the new-session field.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct Suggestion {
+    /// as shown and as put back into the field (`~/Projects/agent-client`)
+    pub path: String,
+    /// a recent session folder (a click starts there) rather than a completion from the disk (a click goes in)
+    #[serde(default)]
+    pub recent: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -120,6 +192,38 @@ pub struct SessionInfo {
     /// the agent's id of the session (ACP), once open (v3)
     #[serde(default)]
     pub acp: String,
+    /// which of the service's agents runs it (`AgentDef::id`; empty: a command of the window's own) (v5)
+    #[serde(default)]
+    pub agent_id: String,
+    /// that agent's name to show ("Claude Code") (v5)
+    #[serde(default)]
+    pub label: String,
+    /// its driver (`AgentDef::kind`) (v5)
+    #[serde(default)]
+    pub kind: String,
+    /// what it has; None from a service older than v5, which ran Hermes only (v5)
+    #[serde(default)]
+    pub caps: Option<Caps>,
+}
+
+impl SessionInfo {
+    /// What it has: the service's word, else what an older service's sessions had (Hermes's).
+    pub fn caps(&self) -> Caps {
+        self.caps.unwrap_or(Caps { api_trace: true, settings: true, list: true, load: true, delete: false })
+    }
+
+    /// Its agent's name to show.
+    pub fn label(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.clone();
+        }
+        if self.caps.is_none() { "Hermes".into() } else { "Agent".into() }
+    }
+
+    /// Which agent it is, for the agent's past sessions: its id, else its command.
+    pub fn agent_key(&self) -> String {
+        if self.agent_id.is_empty() { self.agent.join(" ") } else { self.agent_id.clone() }
+    }
 }
 
 pub fn now_ms() -> u64 {

@@ -10,6 +10,8 @@
 //!   log `agentd.log` beside it.
 //! - `agent-client attach`: stdin and stdout joined to the service's socket, starting the service when none
 //!   runs. A window reaches a service on another machine through it: `ssh -T hp agent-client attach`.
+//! - The agents it runs (`agents.rs`): those found on its machine and in its `agents.toml`, listed in its Hello.
+//!   What a kind has beyond ACP goes through its driver (Hermes: settings, API trace, deleting a session).
 //! - A session's agent runs until a window closes the session (or the agent exits). The service is its parent:
 //!   the ACP crate kills the agent's process group when the connection ends, and an agent left behind by a
 //!   service that died reads EOF on stdin.
@@ -32,6 +34,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::v1::schema::{PermissionOptionId, SessionUpdate};
 
 use crate::acp::{self, Event};
+use crate::agents::{self, Kind};
 use crate::log::{FOLD_AT, Log, Replay};
 use crate::proto::{FromService, SessionInfo, Status, ToService, VERSION, now_ms};
 
@@ -224,10 +227,11 @@ impl Inner {
         let i = &mut s.info;
         i.last = at;
         match &ev {
-            Event::Ready { agent, session } => {
+            Event::Ready { agent, session, list, load, delete } => {
                 i.name = agent.clone();
                 i.acp = session.clone();
                 i.status = Status::Ready;
+                i.caps = Some(agents::with_acp(Kind::of(&i.kind).caps(), *list, *load, *delete));
             }
             Event::Prompt(text) => {
                 i.prompts += 1;
@@ -343,7 +347,12 @@ fn log(msg: &str) {
 fn restore(service: &Service, dir: &Path) {
     let mut g = service.lock();
     let mut n = 0;
-    for (info, log) in crate::log::load_all(dir) {
+    for (mut info, log) in crate::log::load_all(dir) {
+        // from a service before agents had kinds: told from the command
+        if info.caps.is_none() {
+            let kind = Kind::detect(&info.agent);
+            (info.kind, info.label, info.caps) = (kind.name().into(), kind.label().into(), Some(kind.caps()));
+        }
         let (sid, alive) = (info.sid.clone(), info.status != Status::Closed);
         g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new() });
         if alive {
@@ -425,29 +434,47 @@ fn handle(service: &Service, client: u64, msg: ToService) {
     let mut g = service.lock();
     match msg {
         ToService::Hello { version } => {
-            g.send(client, &FromService::Hello { version: VERSION, pid: std::process::id() });
+            let (agents, error) = agents::list();
+            if !error.is_empty() {
+                log(&error);
+            }
+            g.send(client, &FromService::Hello { version: VERSION, pid: std::process::id(), agents });
             let l = g.list();
             if let Some(c) = g.clients.get_mut(&client) {
                 c.version = version;
                 let _ = c.tx.send(l);
             }
         }
-        ToService::New { agent, cwd, load, title } => {
+        ToService::New { agent, cwd, load, title, id } => {
             g.next_session += 1;
             let created = now_ms();
             let sid = format!("{created:x}-{}", g.next_session);
-            let agent = resolve(if agent.is_empty() { vec!["hermes-acp".into()] } else { agent });
+            let (def, kind) = pick_agent(&id, agent);
+            let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+            let cwd = agents::expand(&cwd, &home);
             let again = if load.is_empty() { String::new() } else { format!(", loading {load}") };
-            log(&format!("session {sid}: {} in {cwd}{again}", agent.join(" ")));
+            log(&format!("session {sid}: {} in {cwd}{again}", def.command.join(" ")));
             let (ev_tx, ev_rx) = async_channel::unbounded();
             let (cmd_tx, cmd_rx) = async_channel::unbounded();
-            acp::spawn(agent.clone(), PathBuf::from(&cwd), (!load.is_empty()).then_some(load), true, ev_tx, cmd_rx);
-            let info = SessionInfo { sid: sid.clone(), agent: agent.clone(), cwd, created, last: created, title, ..Default::default() };
+            acp::spawn(def.command.clone(), kind, PathBuf::from(&cwd), (!load.is_empty()).then_some(load), true, ev_tx, cmd_rx);
+            let info = SessionInfo {
+                sid: sid.clone(),
+                agent: def.command.clone(),
+                cwd,
+                created,
+                last: created,
+                title,
+                agent_id: def.id,
+                label: def.label,
+                kind: def.kind,
+                caps: Some(kind.caps()),
+                ..Default::default()
+            };
             let log = Log::create(sessions_dir().join(&sid), &info);
             g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
-            let service = service.clone();
+            let (service, agent) = (service.clone(), def.command);
             std::thread::Builder::new()
                 .name(format!("session {sid}"))
                 .spawn(move || {
@@ -457,9 +484,9 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                         if closed {
                             break;
                         }
-                        // a Hermes session shows the settings it runs with (auto compaction) from the start
-                        if ready && hermes_cli(&agent).is_some() {
-                            settings(service.clone(), sid.clone(), agent.clone(), vec![]);
+                        // an agent with settings on its machine shows them from the start (Hermes: auto compaction)
+                        if ready && kind.caps().settings {
+                            settings(service.clone(), sid.clone(), kind, agent.clone(), vec![]);
                         }
                     }
                 })
@@ -542,13 +569,41 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             }
         }
         ToService::AgentSettings { sid, set } => {
-            if let Some(agent) = g.sessions.get(&sid).map(|s| s.info.agent.clone()) {
+            if let Some((kind, agent)) = g.sessions.get(&sid).map(|s| (Kind::of(&s.info.kind), s.info.agent.clone())) {
                 if !set.is_empty() {
                     let pairs: Vec<String> = set.iter().map(|(k, v)| format!("{k}={v}")).collect();
                     log(&format!("session {sid}: agent settings {}", pairs.join(" ")));
                 }
-                settings(service.clone(), sid, agent, set);
+                settings(service.clone(), sid, kind, agent, set);
             }
+        }
+        ToService::DeletePast { sid, id } => {
+            let Some(s) = g.sessions.get(&sid) else { return };
+            let (kind, agent, commands) = (Kind::of(&s.info.kind), s.info.agent.clone(), s.commands.clone());
+            log(&format!("session {sid}: deleting the agent's session {id}"));
+            match (kind, commands) {
+                // through its CLI (Hermes, OpenClaw), on a thread: it may take seconds
+                (Kind::Hermes | Kind::OpenClaw, _) => {
+                    let service = service.clone();
+                    std::thread::spawn(move || {
+                        let error = kind.delete(&agent, &id).and_then(Result::err).unwrap_or_default();
+                        service.lock().record(&sid, Event::Deleted { id, error });
+                    });
+                }
+                (_, Some(tx)) if s.info.caps.is_some_and(|c| c.delete) => {
+                    let _ = tx.try_send(acp::Command::Delete(id));
+                }
+                _ => g.record(&sid, Event::Deleted { id, error: "this agent can't delete its sessions from here".into() }),
+            }
+        }
+        ToService::Folders { input, recent } => {
+            let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+            let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
+            // off the lock: it reads folders
+            std::thread::spawn(move || {
+                let (list, dir) = (crate::folders::suggestions(&input, &recent, &home), crate::folders::is_dir(&input, &home));
+                let _ = tx.send(line(&FromService::Folders { input, list, dir }));
+            });
         }
         ToService::Close { sid } => {
             // dropping the commands ends the connection, and the ACP crate kills the agent; its log goes
@@ -563,107 +618,33 @@ fn handle(service: &Service, client: u64, msg: ToService) {
 
 /// Sets the agent's settings on its machine, then reads them back, on a thread of its own; logged in the session
 /// as `Event::Settings`.
-fn settings(service: Service, sid: String, agent: Vec<String>, set: Vec<(String, String)>) {
+fn settings(service: Service, sid: String, kind: Kind, agent: Vec<String>, set: Vec<(String, String)>) {
     std::thread::spawn(move || {
-        let (values, error) = agent_settings(&agent, &set);
+        let (values, error) = match kind {
+            Kind::Hermes => agents::hermes::settings(&agent, &set),
+            _ => (vec![], format!("{} has no settings to reach", kind.label())),
+        };
         service.lock().record(&sid, Event::Settings { values, error });
     });
 }
 
-/// `hermes config set` for each pair, then the compression section as `hermes config get` prints it, flattened
-/// ("compression.threshold", "0.5"); and the first error, if any.
-fn agent_settings(agent: &[String], set: &[(String, String)]) -> (Vec<(String, String)>, String) {
-    let Some(cli) = hermes_cli(agent) else { return (vec![], "the agent isn't Hermes: no settings to reach".into()) };
-    let mut error = String::new();
-    for (k, v) in set {
-        let r = if word(k) && word(v) { run_cli(&cli, &["config", "set", k, v]).map(drop) } else { Err(format!("not a setting: {k} = {v}")) };
-        if let Err(e) = r {
-            error = e;
-            break;
-        }
+/// The agent a `New` asks for: one of `agents::list` by its id, else the command as sent (the first agent
+/// listed when there is none, as an older window sends), named after the agent listed with that command.
+fn pick_agent(id: &str, command: Vec<String>) -> (crate::proto::AgentDef, Kind) {
+    let (list, _) = agents::list();
+    if let Some(d) = list.iter().find(|d| !id.is_empty() && d.id == id) {
+        return (d.clone(), Kind::of(&d.kind));
     }
-    match run_cli(&cli, &["config", "get", "compression"]) {
-        Ok(out) => (section("compression", &out), error),
-        Err(e) => (vec![], if error.is_empty() { e } else { error }),
+    let command = match command.is_empty() {
+        true => list.first().map(|d| d.command.clone()).unwrap_or_else(|| vec!["hermes-acp".into()]),
+        false => command,
+    };
+    let command = agents::resolve(command);
+    if let Some(d) = list.iter().find(|d| d.command == command) {
+        return (d.clone(), Kind::of(&d.kind));
     }
-}
-
-/// The `hermes` command beside the session's agent command, which runs where the agent does: `hermes-acp` →
-/// `hermes`, `ssh -T hp hermes-acp` → `ssh -T hp hermes`, `hermes -p work acp` → `hermes -p work`.
-pub(crate) fn hermes_cli(agent: &[String]) -> Option<Vec<String>> {
-    let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
-    if let Some(i) = agent.iter().rposition(|a| base(a) == "hermes-acp") {
-        let mut cli = agent[..i].to_vec();
-        cli.push(format!("{}hermes", &agent[i][..agent[i].len() - "hermes-acp".len()]));
-        return Some(cli);
-    }
-    let i = agent.iter().rposition(|a| a == "acp")?;
-    agent[..i].iter().any(|a| base(a) == "hermes").then(|| agent[..i].to_vec())
-}
-
-/// A key or value that passes through a remote shell (ssh) as it is: letters, digits and `._-`.
-fn word(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-}
-
-/// Runs `cli args` to the end (30 s at most): its output, or its last line of errors (of its output when it
-/// wrote none there: `hermes sessions delete` says "No session …" on stdout).
-pub(crate) fn run_cli(cli: &[String], args: &[&str]) -> Result<String, String> {
-    let child = Command::new(&cli[0])
-        .args(&cli[1..])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("{}: {e}", cli[0]))?;
-    let pid = child.id();
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || tx.send(child.wait_with_output()));
-    let what = format!("`{} {}`", cli.join(" "), args.join(" "));
-    match rx.recv_timeout(Duration::from_secs(30)) {
-        Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
-        Ok(Ok(out)) => {
-            let last_line = |b: &[u8]| String::from_utf8_lossy(b).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
-            let last = Some(last_line(&out.stderr)).filter(|l| !l.is_empty()).unwrap_or_else(|| last_line(&out.stdout));
-            Err(format!("{what}: {}", if last.is_empty() { out.status.to_string() } else { last }))
-        }
-        Ok(Err(e)) => Err(format!("{what}: {e}")),
-        Err(_) => {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
-            Err(format!("{what} took over 30 s"))
-        }
-    }
-}
-
-/// The `key: value` lines of a config section as `hermes config get SECTION` prints it, keyed `SECTION.key`.
-fn section(name: &str, out: &str) -> Vec<(String, String)> {
-    out.lines()
-        .filter(|l| !l.starts_with(' '))
-        .filter_map(|l| l.split_once(": "))
-        .filter(|(k, _)| word(k))
-        .map(|(k, v)| (format!("{name}.{k}"), v.trim().to_string()))
-        .collect()
-}
-
-/// A bare command name looked up in PATH, then in ~/.local/bin (a service started over ssh or from the Dock
-/// may have neither on its PATH).
-pub(crate) fn resolve(mut agent: Vec<String>) -> Vec<String> {
-    if agent[0].contains('/') {
-        return agent;
-    }
-    let home = std::env::var("HOME").unwrap_or_default();
-    let path = std::env::var("PATH").unwrap_or_default();
-    let found = path
-        .split(':')
-        .map(PathBuf::from)
-        .chain([Path::new(&home).join(".local/bin")])
-        .map(|d| d.join(&agent[0]))
-        .find(|p| p.is_file());
-    if let Some(p) = found {
-        agent[0] = p.display().to_string();
-    }
-    agent
+    let kind = Kind::detect(&command);
+    (crate::proto::AgentDef { id: String::new(), label: kind.label().into(), kind: kind.name().into(), command }, kind)
 }
 
 #[cfg(test)]
@@ -671,23 +652,8 @@ mod tests {
     use super::*;
 
     fn session(inner: &mut Inner, sid: &str) {
-        let info = SessionInfo { sid: sid.into(), ..Default::default() };
+        let info = SessionInfo { sid: sid.into(), kind: "claude".into(), caps: Some(Kind::Claude.caps()), ..Default::default() };
         inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new() });
-    }
-
-    #[test]
-    fn hermes_settings_go_through_the_hermes_beside_the_agent() {
-        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        assert_eq!(hermes_cli(&v(&["/Users/me/.local/bin/hermes-acp"])), Some(v(&["/Users/me/.local/bin/hermes"])));
-        assert_eq!(hermes_cli(&v(&["ssh", "-T", "hp", "hermes-acp"])), Some(v(&["ssh", "-T", "hp", "hermes"])));
-        assert_eq!(hermes_cli(&v(&["hermes", "-p", "work", "acp"])), Some(v(&["hermes", "-p", "work"])));
-        assert_eq!(hermes_cli(&v(&["claude-code-acp"])), None);
-        assert!(word("compression.threshold") && word("0.75") && !word("1; rm -rf ~") && !word(""));
-        let out = "enabled: true\nthreshold: 0.5\nmodel_thresholds: {}\nnested:\n  inner: 1\n";
-        assert_eq!(
-            section("compression", out),
-            [("compression.enabled", "true"), ("compression.threshold", "0.5"), ("compression.model_thresholds", "{}")].map(|(k, v)| (k.to_string(), v.to_string()))
-        );
     }
 
     #[test]
@@ -699,8 +665,11 @@ mod tests {
         inner.sessions.get_mut("s").unwrap().watchers.insert(1);
         let status = |inner: &Inner| inner.sessions["s"].info.status;
 
-        inner.record("s", Event::Ready { agent: "hermes-agent".into(), session: "local-1".into() });
+        inner.record("s", Event::Ready { agent: "claude-agent-acp".into(), session: "local-1".into(), list: true, load: true, delete: true });
         assert_eq!(status(&inner), Status::Ready);
+        // what the agent said it does joins what its kind has
+        let caps = inner.sessions["s"].info.caps.unwrap();
+        assert!(caps.list && caps.load && caps.delete && !caps.api_trace);
         inner.record("s", Event::Prompt("hi there".into()));
         assert_eq!((status(&inner), inner.sessions["s"].info.prompts), (Status::Running, 1));
         let request: agent_client_protocol::v1::schema::RequestPermissionRequest = serde_json::from_value(serde_json::json!({
@@ -717,7 +686,7 @@ mod tests {
         inner.record("s", Event::Update(title));
         inner.record("s", Event::TurnEnded("EndTurn".into()));
         let info = &inner.sessions["s"].info;
-        assert_eq!((info.status, info.title.as_str(), info.first_prompt.as_str(), info.name.as_str()), (Status::Ready, "Greeting", "hi there", "hermes-agent"));
+        assert_eq!((info.status, info.title.as_str(), info.first_prompt.as_str(), info.name.as_str()), (Status::Ready, "Greeting", "hi there", "claude-agent-acp"));
 
         // what the watcher got: every event, numbered from 1, each line parsing back into the event it was
         let lines: Vec<Arc<str>> = rx.try_iter().collect();

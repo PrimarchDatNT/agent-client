@@ -122,7 +122,7 @@ impl ChatView {
                 .text_size(px(13.))
                 .text_color(c(FG_DIM))
                 .whitespace_normal()
-                .child("Nothing traced yet. Each request Hermes sends to the model, and each tool it runs, shows up here as it happens (the api-trace plugin on the Hermes host records them).")
+                .child(format!("Nothing traced yet. Each request {} sends to the model, and each tool it runs, shows up here as it happens (the api-trace plugin where it runs records them).", self.label))
                 .into_any_element()
         } else {
             div().size_full().pb(px(8.)).child(rows).into_any_element()

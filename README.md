@@ -1,7 +1,8 @@
 # agent-client
 
 A small native chat client for [ACP](https://agentclientprotocol.com) agents, written with
-[GPUI](https://www.gpui.rs) (the UI framework of Zed). Hermes Agent comes first: it is the agent it has been tested with.
+[GPUI](https://www.gpui.rs) (the UI framework of Zed). It runs Hermes Agent, Claude Code (through its ACP adapter) and
+OpenClaw (its ACP bridge), side by side; Hermes is the one it shows the most of (below: Agents).
 
 Beside the chat it shows what the agent does with the model: every API request of a turn, with the messages it
 sent (only the new ones), the system prompt, the reasoning and text that came back, token use, timing, and the
@@ -13,11 +14,12 @@ tools that ran. The raw ACP traffic is there too.
   the agent's past sessions, then the selected one's model API calls turn by turn (the newest turn first, its
   calls in order; "N earlier calls" reveals 10 more), then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
-  whole tree. Under the sessions, **HISTORY** lists the agent's other sessions, newest first (ACP
-  `session/list`, asked again after turns and by Refresh): a click opens one again with its whole conversation
-  (`session/load`, which Hermes answers by replaying it), to go on with it. Its trash button (on hover) deletes
-  one for good after asking, as claude-sessions deletes a recent session: `hermes sessions delete` on the agent's
-  machine, through its ssh when remote (ACP has no delete; Hermes can't restore one).
+  whole tree. Under the sessions, **HISTORY** lists the agents' other sessions, newest first, every agent's
+  together (ACP `session/list`, asked again after turns and by Refresh): a click opens one again with its whole
+  conversation (`session/load`, which the agent answers by replaying it), to go on with it. Its trash button (on
+  hover) deletes one for good after asking, as claude-sessions deletes a recent session: Hermes and OpenClaw
+  through their CLI on the agent's machine (`hermes sessions delete`, `openclaw sessions delete`), Claude Code
+  over ACP (`session/delete`). None of them can restore one.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
@@ -129,30 +131,66 @@ so launchers list it and its window gets the icon.
 The icon is drawn in code, in one set with tre-term's and Claude Sessions': `scripts/app-icon.py` writes it as SVG
 and renders the three PNGs in `assets/` with `rsvg-convert`.
 
+## Agents
+
+The service runs the agents it finds where it runs (on PATH, `~/.local/bin`, `~/.npm-global/bin`,
+`/opt/homebrew/bin`, `/usr/local/bin`):
+
+| Agent | Command | Install, login | What the window shows beyond ACP |
+| --- | --- | --- | --- |
+| Hermes | `hermes-acp` | Hermes Agent's installer; its model keys in `~/.hermes/.env` | the API trace and Trajectory (its plugin, below), automatic compaction, deleting a past session |
+| Claude Code | `claude-agent-acp` | `npm install -g @agentclientprotocol/claude-agent-acp`; Claude Code's own login (`claude auth login`), no API key | its model, effort and permission mode as pickers; deleting a past session |
+| OpenClaw | `openclaw acp` | OpenClaw, with its gateway running (or started by a wrapper) | deleting a past session |
+
+Another agent, or another command for one of these, goes in `agents.toml` in the service's config folder
+(`~/.config/agent-client/`, or `AGENT_CLIENT_DIR`):
+
+```toml
+[[agent]]
+id = "claude"                      # an existing id replaces that agent; a new one adds an agent
+label = "Claude Code"
+kind = "claude"                    # hermes, claude, openclaw, or none: ACP alone
+command = ["/opt/homebrew/bin/claude-agent-acp"]
+
+[[agent]]
+id = "openclaw"
+command = []                       # no command: not offered
+```
+
+`+` opens a dialog: the agent, then the folder where it runs (`~` is the home there), with its recent folders
+and completions from the disk as you type; Enter starts. What the agents do with permissions is theirs: Hermes
+asks before a file edit (not before a shell command), Claude Code by its permission mode, OpenClaw only if its
+config asks (`tools.exec.mode`). OpenClaw's past sessions come back as text, without their tool calls.
+
+A Claude Code started from inside a Claude Code session would run as that session's child: agent-client drops
+the parent's environment markers (`CLAUDECODE`, `CLAUDE_CODE_*`…) when it starts.
+
 ## Run
 
 ```sh
-agent-client [--cwd DIR] [-- AGENT COMMAND...]
+agent-client [--cwd DIR] [--agent ID] [-- AGENT COMMAND...]
 ```
 
-The agent command defaults to `hermes-acp`. To run the agent on another machine, put ssh in front of it. That
-machine needs agent-client too, for its service:
+New sessions run the agent the service lists as ID (`hermes`, `claude`, `openclaw`), else AGENT COMMAND, else
+the service's first agent (Hermes where it has it). To run the agents on another machine, put ssh in front.
+That machine needs agent-client too, for its service:
 
 ```sh
 agent-client --cwd /srv/project -- ssh -T myhost hermes-acp
 ```
 
-The window opens the service's most recent session, or one in DIR when there is none. `+` opens another in the
-selected session's folder.
+The window opens the service's most recent session, or one in DIR when there is none. `+` opens another, of
+any of the service's agents.
 
 Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 
 | Option | What it does |
 | --- | --- |
 | `--cwd DIR` | the first session's working directory, on the agent's machine |
+| `--agent ID` | new sessions run this agent of the service's (`hermes`, `claude`, `openclaw`, or an id from `agents.toml`) |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog) |
 | `daemon` | the agent service (the window starts it) |
 | `attach` | stdin and stdout joined to this machine's service, starting it if needed (what the window runs over ssh) |
 
@@ -219,6 +257,8 @@ A record still in flight has a start and no end: the overview marks where it sta
 | File | What it holds |
 | --- | --- |
 | `src/daemon.rs` | the agent service: sessions, `attach` |
+| `src/agents/` | the agents it runs: found or in `agents.toml`, what each has; a driver per kind (`hermes.rs`, `claude.rs`, `openclaw.rs`) |
+| `src/folders.rs` | folder suggestions for `+`, run where the agents are |
 | `src/log.rs` | a session's log: on disk, folded at the end of each turn |
 | `src/proto.rs` | what the window and the service say to each other |
 | `src/hub.rs` | the window's connection to the service, its session list |
@@ -235,6 +275,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/install-macos.sh` | Agent Client.app, on macOS |
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 | `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
+| `scripts/agents-check.py` | each agent checked through a service of its own: prompt, permission allowed and denied, cancel, catch-up, History, close, deleting the test session |
 | `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces, the window opening it, a restart |
 
 ## License

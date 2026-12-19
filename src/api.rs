@@ -1,16 +1,12 @@
 //! The model API trace of a session: the lines Hermes's `api-trace` plugin (`hermes-plugin/api-trace`) writes
-//! to `plugin-data/api-trace/events.jsonl`, followed on the agent's host (through the agent's own ssh when it
-//! runs over ssh, filtered to the session there) and folded into rows: a `Turn` where a prompt starts, then
+//! to `plugin-data/api-trace/events.jsonl`, followed on the agent's host by its driver (`agents/hermes.rs`)
+//! and folded into rows: a `Turn` where a prompt starts, then
 //! one `Call` per model request with its response or error and the tool runs it asked for.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{ChildStdin, Command, Stdio};
 
-use async_channel::Sender;
 use serde_json::Value;
 
-use crate::acp::Event;
 use crate::thread::Change;
 
 pub struct Turn {
@@ -513,56 +509,6 @@ pub fn content_text(c: &Value) -> String {
             .join("\n"),
         other => other.to_string(),
     }
-}
-
-/// Stops a trace follower when dropped: its stdin closes, `read` returns, and `kill 0` ends the pipeline.
-pub struct Follower(#[allow(dead_code)] ChildStdin);
-
-/// Starts following the trace lines of `session`, each sent as `Event::Api`. The follower runs on the
-/// agent's host when the agent command is `ssh ... HOST ...`, else here; it runs until the returned
-/// `Follower` is dropped or this process ends. A session can end long before the service does, and a
-/// quiet trace never wakes the reader, so the session must hold the `Follower` to stop it.
-pub fn follow(agent: &[String], session: &str, events: Sender<Event>) -> Option<Follower> {
-    if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c)) {
-        return None;
-    }
-    // `read` waits for our end of stdin to close; `kill 0` then stops the pipeline with its shell.
-    let script = format!(
-        "tail -n +1 -F \"${{HERMES_HOME:-$HOME/.hermes}}/plugin-data/api-trace/events.jsonl\" 2>/dev/null \
-         | grep --line-buffered -F '\"sid\": \"{session}\"' & read x; kill 0"
-    );
-    let mut cmd = match ssh_prefix(agent) {
-        Some(prefix) => {
-            let mut c = Command::new(&prefix[0]);
-            c.args(&prefix[1..]).arg(&script);
-            c
-        }
-        None => {
-            use std::os::unix::process::CommandExt as _;
-            let mut c = Command::new("sh");
-            // a process group of its own, so `kill 0` stops only the follower
-            c.arg("-c").arg(&script).process_group(0);
-            c
-        }
-    };
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = cmd.spawn().ok()?;
-    let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let _ = std::thread::Builder::new().name("api-trace".into()).spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { break };
-            if events.send_blocking(Event::Api(line)).is_err() {
-                break;
-            }
-        }
-        // not kill(): that would stop only the shell and leave tail and grep behind
-        let _ = child.wait();
-    });
-    Some(Follower(stdin))
 }
 
 /// Where the agent runs: the ssh host of an agent command run through ssh, else "local".

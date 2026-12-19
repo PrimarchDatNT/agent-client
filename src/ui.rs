@@ -16,19 +16,23 @@ use gpui::{
     ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, WindowId, Anchor, anchored, deferred, div, img, list, px,
 };
 use std::sync::Arc;
-use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::text::TextView;
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
 
 use crate::acp::{Dir, Event, PastSession};
 use crate::hub::{Conn, Hub};
-use crate::proto::{SessionInfo, Status, ToService, now_ms};
+use crate::proto::{Caps, SessionInfo, Status, ToService, now_ms};
 use crate::api::{ApiTrace, CallState, Item, Style};
 use crate::style::*;
 use crate::thread::{ConfigOption, Entry, Thread};
 use crate::trajectory::{At, Trajectory};
 
 mod ledger;
+
+/// A HISTORY row: its agent (`SessionInfo::agent_key`), the agent's name, whether it deletes sessions, the
+/// session, where it ran, and its folder's listing.
+type PastRow = (String, String, bool, PastSession, String, Option<Arc<crate::icons::Folder>>);
 
 const MAC: bool = cfg!(target_os = "macos");
 /// claude-sessions' tree geometry: the connector line under the section caret, the icon column
@@ -126,8 +130,13 @@ pub struct ChatView {
     details_folded: bool,
     /// the composer's open menu: an option's id, or "compact"
     menu: Option<String>,
-    /// "Delete this session?" open for a HISTORY session (with its place and age, as its row shows them)
-    ask_delete: Option<(PastSession, String)>,
+    /// "Delete this session?" open for a HISTORY session: its agent (`SessionInfo::agent_key`), the session,
+    /// and its place and age as its row shows them
+    ask_delete: Option<(String, PastSession, String)>,
+    /// the new-session dialog open (`+`), the agent picked in it (`AgentDef::id`), its folder field
+    new_open: bool,
+    new_agent: String,
+    new_folder: Entity<InputState>,
     /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
     /// couldn't be read or set; a change on its way
     settings: Vec<(String, String)>,
@@ -153,6 +162,8 @@ pub struct ChatView {
     close_armed: bool,
     state: State,
     agent: String,
+    /// the agent's name to show ("Claude Code")
+    label: String,
     /// where the agent runs: "hp · /tmp/acp-probe"
     place: String,
     /// the session's folder on the agent's machine, and what is in it once listed (for its icon)
@@ -186,8 +197,10 @@ impl ChatView {
         }
         let trace_list = ListState::new(trace_rows.len(), ListAlignment::Top, px(600.));
         trace_list.set_follow_mode(FollowMode::Tail);
-        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message Hermes…").submit_on_enter(true));
+        let label = link.as_ref().map_or_else(|| "Hermes".to_string(), |(_, info)| info.label());
+        let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder(format!("Message {label}…")).submit_on_enter(true));
         let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
+        let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("~/Projects/…"));
         let input_window = window.window_handle().window_id();
         let traj_list = ListState::new(0, ListAlignment::Top, px(600.));
         traj_list.set_follow_mode(FollowMode::Tail);
@@ -226,6 +239,9 @@ impl ChatView {
             details_folded: false,
             menu: None,
             ask_delete: None,
+            new_open: false,
+            new_agent: String::new(),
+            new_folder,
             settings: vec![],
             settings_error: String::new(),
             settings_saving: false,
@@ -241,6 +257,7 @@ impl ChatView {
             close_armed: false,
             state,
             agent: title,
+            label,
             place,
             cwd: info.cwd,
             folder: None,
@@ -276,12 +293,23 @@ impl ChatView {
                 cx.notify();
             }
         });
-        self._subs = vec![sub, search];
+        let new_folder = self.new_folder.clone();
+        let folder = cx.subscribe_in(&new_folder, window, |this: &mut Self, input, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => {
+                let text = input.read(cx).value().to_string();
+                if let Some(h) = this.hub_entity() {
+                    h.update(cx, |h, cx| h.ask_folders(&text, cx));
+                }
+            }
+            InputEvent::PressEnter { .. } => this.start_new(None, cx),
+            _ => {}
+        });
+        self._subs = vec![sub, search, folder];
     }
 
     /// The view of one of the service's sessions; its events come through the hub (`on_logged`).
     pub fn for_session(hub: WeakEntity<Hub>, info: SessionInfo, place: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let name = if info.name.is_empty() { "hermes-agent".to_string() } else { info.name.clone() };
+        let name = if info.name.is_empty() { info.label().to_lowercase() } else { info.name.clone() };
         Self::new(name, place, Thread::default(), ApiTrace::default(), vec![], Some((hub, info)), window, cx)
     }
 
@@ -299,6 +327,68 @@ impl ChatView {
 
     fn hub_entity(&self) -> Option<Entity<Hub>> {
         self.hub.as_ref().and_then(|h| h.upgrade())
+    }
+
+    /// What this session's agent has (the service's word; a screenshot's view has Hermes's).
+    fn caps(&self, cx: &App) -> Caps {
+        self.hub_entity()
+            .and_then(|h| h.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.caps()))
+            .unwrap_or_else(|| SessionInfo::default().caps())
+    }
+
+    /// The new-session dialog (`+`): this session's agent picked, its folder in the field, the rows for it asked.
+    fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub_entity() else { return };
+        let (agent_id, home) = {
+            let h = hub.read(cx);
+            let mine = h.sessions.iter().find(|i| i.sid == self.sid).map(|i| i.agent_id.clone()).unwrap_or_default();
+            let id = if h.agents.iter().any(|d| d.id == mine) { mine } else { h.agents.first().map(|d| d.id.clone()).unwrap_or_default() };
+            (id, h.folders.get(&self.cwd).cloned().flatten().map(|f| f.home.clone()).unwrap_or_default())
+        };
+        let folder = if home.is_empty() { self.cwd.clone() } else { crate::folders::tilde(&self.cwd, std::path::Path::new(&home)) };
+        self.new_open = true;
+        self.new_agent = agent_id;
+        self.menu = None;
+        self.new_folder.update(cx, |s, cx| {
+            s.set_value(folder.clone(), window, cx);
+            s.focus(window, cx);
+        });
+        hub.update(cx, |h, cx| {
+            h.folder_rows = None;
+            h.ask_folders(&folder, cx);
+        });
+        cx.notify();
+    }
+
+    /// For screenshots: the new-session dialog open on `agent`, with `folder` typed (the hub has its rows).
+    #[cfg(feature = "shot")]
+    pub fn show_new_for_shot(&mut self, agent: &str, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_open = true;
+        self.new_agent = agent.to_string();
+        self.new_folder.update(cx, |s, cx| s.set_value(folder.to_string(), window, cx));
+    }
+
+    /// Starts the dialog's session: in `folder`, else in the field's when it names a folder there.
+    fn start_new(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub_entity() else { return };
+        if !self.new_open {
+            return;
+        }
+        let typed = self.new_folder.read(cx).value().trim().to_string();
+        let folder = match folder {
+            Some(f) => f,
+            None => {
+                let ok = hub.read(cx).folder_rows.as_ref().is_some_and(|(input, _, dir)| input.trim() == typed && *dir);
+                if !ok {
+                    return;
+                }
+                typed
+            }
+        };
+        self.new_open = false;
+        let agent = self.new_agent.clone();
+        hub.update(cx, |h, cx| h.start(&agent, &folder, cx));
+        cx.notify();
     }
 
     /// The service can be told something now (always true without one, in screenshots).
@@ -439,7 +529,7 @@ impl ChatView {
                     self.trace_list.remeasure_items(before - 1..before);
                 }
             }
-            Event::Ready { agent, session } => {
+            Event::Ready { agent, session, .. } => {
                 self.agent = agent;
                 self.session = session;
                 if self.state == State::Starting {
@@ -491,7 +581,7 @@ impl ChatView {
                 self.settings_error = error;
             }
             // the tree's HISTORY: the hub keeps the list
-            Event::Past { .. } => {}
+            Event::Past { .. } | Event::Deleted { .. } => {}
             Event::Failed(why) => {
                 let c = self.thread.push(Entry::Notice(why));
                 self.changed(c);
@@ -624,31 +714,15 @@ impl ChatView {
         cx.notify();
     }
 
-    fn setting(&self, key: &str) -> Option<&str> {
-        self.settings.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
-    }
-
-    /// Hermes's automatic compaction: None until read, then Some(None) when it is off, else the threshold.
+    /// The agent's automatic compaction (its settings, `agents/hermes.rs`): None until read, then Some(None) when
+    /// it is off, else the threshold.
     fn compaction(&self) -> Option<Option<f64>> {
-        let enabled = self.setting("compression.enabled")?;
-        if enabled != "true" {
-            return Some(None);
-        }
-        Some(Some(self.setting("compression.threshold").and_then(|t| t.parse().ok()).unwrap_or(0.5)))
+        crate::agents::hermes::compaction(&self.settings)
     }
 
-    /// Turns Hermes's automatic compaction off, or on at a threshold (`hermes config set` where the agent runs).
+    /// Turns the agent's automatic compaction off, or on at a threshold (set where the agent runs).
     fn set_compaction(&mut self, to: Option<f64>, cx: &mut Context<Self>) {
-        let mut set = vec![];
-        match to {
-            None => set.push(("compression.enabled".to_string(), "false".to_string())),
-            Some(t) => {
-                if self.setting("compression.enabled") != Some("true") {
-                    set.push(("compression.enabled".to_string(), "true".to_string()));
-                }
-                set.push(("compression.threshold".to_string(), format!("{t}")));
-            }
-        }
+        let set = crate::agents::hermes::set_compaction(&self.settings, to);
         self.settings_saving = true;
         self.tell(ToService::AgentSettings { sid: self.sid.clone(), set }, cx);
         cx.notify();
@@ -697,7 +771,7 @@ impl ChatView {
             .pl(px(if MAC { 78. } else { 14. }))
             .pr(px(14.))
             .on_mouse_down(MouseButton::Left, drag_window)
-            .child(div().text_size(px(12.)).text_color(c(HEADER)).child("HERMES AGENT"))
+            .child(div().text_size(px(12.)).text_color(c(HEADER)).child(self.label.to_uppercase()))
             .child(div().flex_1())
             .child(div().text_size(px(11.5)).text_color(c(FG_DIM)).child(self.agent.clone()));
         let calls = self.api.calls();
@@ -732,12 +806,10 @@ impl ChatView {
                     .cursor_pointer()
                     .hover(|s| s.bg(c(SEL_OFF)).text_color(c(FG_STRONG)))
                     .child("+")
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         // not a click on the header too: that folds the section
                         cx.stop_propagation();
-                        if let Some(h) = this.hub_entity() {
-                            h.update(cx, |h, cx| h.new_session(cx));
-                        }
+                        this.open_new(window, cx);
                     }));
                 let folded = hub.read(cx).sessions_folded;
                 col = col.child(section_header("tree-session", format!("SESSIONS · {n}"), None, Some(folded)).child(add).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -760,13 +832,17 @@ impl ChatView {
             }
             None => col = col.child(section_header("tree-session", "SESSION".into(), None, None)).child(self.session_card(true, cx)),
         }
-        col = col
-            .child(divider())
-            .child(section_header("tree-api", format!("API CALLS · {calls}"), badge, Some(self.folded[0])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.folded[0] = !this.folded[0];
-                cx.notify();
-            })));
-        if !self.folded[0] {
+        // the model API calls, for an agent whose calls are followed (Hermes's api-trace plugin)
+        let api_trace = self.caps(cx).api_trace;
+        if api_trace {
+            col = col
+                .child(divider())
+                .child(section_header("tree-api", format!("API CALLS · {calls}"), badge, Some(self.folded[0])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.folded[0] = !this.folded[0];
+                    cx.notify();
+                })));
+        }
+        if api_trace && !self.folded[0] {
             if self.api.items.is_empty() {
                 col = col.child(
                     div()
@@ -776,7 +852,7 @@ impl ChatView {
                         .text_size(px(12.))
                         .text_color(c(FG_DIM))
                         .whitespace_normal()
-                        .child("None yet. Each request Hermes sends to the model shows up here as it goes (the api-trace plugin on the Hermes host records them)."),
+                        .child(format!("None yet. Each request {} sends to the model shows up here as it goes (the api-trace plugin where it runs records them).", self.label)),
                 );
             }
             // newest turn first, its calls in the order they were made; "N earlier calls" reveals 10 more
@@ -846,9 +922,9 @@ impl ChatView {
             hub.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.title.clone()).filter(|t| !t.is_empty())
         });
         let title = named.clone().or_else(|| first_prompt.as_deref().map(first_line)).unwrap_or_else(|| {
-            if self.session.is_empty() { "Starting Hermes…".into() } else { "New session".into() }
+            if self.session.is_empty() { format!("Starting {}…", self.label) } else { "New session".into() }
         });
-        // the icon's topic words: the session's title, or its first prompt until Hermes names it
+        // the icon's topic words: the session's title, or its first prompt until the agent names it
         let topic_of = named.or(first_prompt).unwrap_or_default();
         let folder = self.folder.clone().or_else(|| {
             let hub = self.hub_entity()?;
@@ -993,6 +1069,7 @@ impl ChatView {
     fn has_compaction(&self, cx: &App) -> bool {
         self.hub.is_some()
             && !self.service_too_old(cx)
+            && self.caps(cx).settings
             && (!self.settings.is_empty() || !self.settings_error.is_empty() || self.thread.options.iter().any(|o| o.category == "thought_level"))
     }
 
@@ -1199,17 +1276,23 @@ impl ChatView {
     /// "Show all"); a click opens one again with its conversation (ACP `session/load`).
     fn history(&self, mut col: Div, hub: &Entity<Hub>, cx: &mut Context<Self>) -> Div {
         const HISTORY_FEW: usize = 6;
-        let (past, error, pending, folded, all, rows, deleting) = {
+        let (past, errors, pending, folded, all, rows, deleting, several) = {
             let h = hub.read(cx);
             let open: Vec<String> = h.sessions.iter().filter(|i| !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
-            let rows: Vec<(PastSession, String, Option<Arc<crate::icons::Folder>>)> = h
-                .past
-                .iter()
-                .flatten()
-                .filter(|p| !open.contains(&p.id))
-                .map(|p| (p.clone(), h.place(&p.cwd), h.folders.get(&p.cwd).cloned().flatten()))
-                .collect();
-            (h.past.is_some(), h.past_error.clone(), h.past_pending, h.history_folded, h.history_all, rows, h.deleting.clone())
+            // every agent's but the open ones, newest first whichever agent: (its key, its name, whether it
+            // deletes, the session, its place, its folder)
+            let mut rows: Vec<PastRow> = vec![];
+            for (key, p) in &h.past {
+                let kind = crate::agents::Kind::of(&p.kind);
+                for s in p.list.iter().flatten().filter(|s| !open.iter().any(|acp| kind.same_session(&s.id, acp))) {
+                    rows.push((key.clone(), p.label.clone(), p.caps.delete, s.clone(), h.place(&s.cwd), h.folders.get(&s.cwd).cloned().flatten()));
+                }
+            }
+            rows.sort_by_key(|r| std::cmp::Reverse(iso_ms(&r.3.updated).unwrap_or(0)));
+            let errors: Vec<String> = h.past.values().filter(|p| !p.error.is_empty()).map(|p| format!("{}: {}", p.label, p.error)).collect();
+            let listed = h.past.values().any(|p| p.list.is_some());
+            let several = h.past.values().filter(|p| p.list.as_ref().is_some_and(|l| !l.is_empty())).count() > 1;
+            (listed, errors, h.past.values().any(|p| p.pending), h.history_folded, h.history_all, rows, h.deleting.clone(), several)
         };
         let n = rows.len();
         let badge = pending.then(|| ("listing".to_string(), ACCENT));
@@ -1232,6 +1315,7 @@ impl ChatView {
                 if let Some(h) = this.hub_entity() {
                     h.update(cx, |h, cx| {
                         h.want_past(&sid, true);
+                        h.refresh_past();
                         cx.notify();
                     });
                 }
@@ -1253,11 +1337,18 @@ impl ChatView {
         if self.service_older_than(3, cx) {
             return col.child(note("Needs a newer agent service: the running one is an older build. It is replaced a minute after its last session and window close.".into(), WAIT));
         }
-        if !error.is_empty() {
-            col = col.child(note(error, DANGER));
+        for e in errors {
+            col = col.child(note(e, DANGER));
         }
         if !past {
-            return col.child(note(if self.state == State::Closed { "Open a session (+) to list them.".into() } else { "Asking Hermes…".into() }, if self.state == State::Closed { FG_DIM } else { ACCENT }));
+            let (text, color) = if self.state == State::Closed {
+                ("Open a session (+) to list them.".to_string(), FG_DIM)
+            } else if !self.caps(cx).list {
+                (format!("{} doesn't list its sessions.", self.label), FG_DIM)
+            } else {
+                (format!("Asking {}…", self.label), ACCENT)
+            };
+            return col.child(note(text, color));
         }
         if n == 0 {
             return col.child(note("None besides the open ones.".into(), FG_DIM));
@@ -1265,9 +1356,12 @@ impl ChatView {
         let now = now_ms();
         let shown = if all { n } else { n.min(HISTORY_FEW) };
         let more = n > HISTORY_FEW;
-        for (i, (p, place, folder)) in rows.into_iter().take(shown).enumerate() {
+        for (i, (key, label, deletes, p, place, folder)) in rows.into_iter().take(shown).enumerate() {
             let last = i + 1 == shown && !more;
-            let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
+            // a title that is only its id (OpenClaw's gateway key) names nothing
+            let title = if p.title.trim().is_empty() || p.title == p.id { "Untitled".to_string() } else { p.title.clone() };
+            // which agent, once there are several
+            let place = if several { format!("{label} · {place}") } else { place };
             let sub = match ago(&p.updated, now) {
                 Some(when) => format!("{place} · {when}"),
                 None => place,
@@ -1277,8 +1371,8 @@ impl ChatView {
             let icon = crate::icons::session(&p.cwd, &title, folder.as_deref(), cx);
             let row: SharedString = format!("past-{}", p.id).into();
             // claude-sessions' trash button: shown while the row is hovered, red under the pointer
-            let trash = (!gone).then(|| {
-                let (p, sub) = (p.clone(), sub.clone());
+            let trash = (!gone && deletes).then(|| {
+                let (key, p, sub) = (key.clone(), p.clone(), sub.clone());
                 div()
                     .id(SharedString::from(format!("past-del-{}", p.id)))
                     .flex_none()
@@ -1298,7 +1392,7 @@ impl ChatView {
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.menu = None;
-                        this.ask_delete = Some((p.clone(), sub.clone()));
+                        this.ask_delete = Some((key.clone(), p.clone(), sub.clone()));
                         cx.notify();
                     }))
             });
@@ -1324,7 +1418,7 @@ impl ChatView {
                             return;
                         }
                         if let Some(h) = this.hub_entity() {
-                            h.update(cx, |h, cx| h.open_past(&p, cx));
+                            h.update(cx, |h, cx| h.open_past(&key, &p, cx));
                         }
                     })),
             );
@@ -1350,8 +1444,9 @@ impl ChatView {
 
     /// "Delete this session?" over the window, as claude-sessions asks it: the session named, then what deleting
     /// means. A click outside it or Esc cancels.
-    fn delete_dialog(&self, p: PastSession, sub: String, cx: &mut Context<Self>) -> AnyElement {
-        let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
+    fn delete_dialog(&self, key: String, p: PastSession, sub: String, cx: &mut Context<Self>) -> AnyElement {
+        let label = self.hub_entity().and_then(|h| h.read(cx).past.get(&key).map(|p| p.label.clone())).unwrap_or_else(|| self.label.clone());
+        let title = if p.title.trim().is_empty() || p.title == p.id { "Untitled".to_string() } else { p.title.clone() };
         let button = |id: &'static str, label: &'static str, fg: u32, bg: gpui::Hsla, hover: gpui::Hsla| {
             div()
                 .id(id)
@@ -1374,7 +1469,7 @@ impl ChatView {
         let delete = button("delete-confirm", "Delete", DANGER, ca(DANGER, 0.14), ca(DANGER, 0.24)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.ask_delete = None;
             if let Some(h) = this.hub_entity() {
-                h.update(cx, |h, cx| h.delete_past(&p, cx));
+                h.update(cx, |h, cx| h.delete_past(&key, &p, cx));
             }
             cx.notify();
         }));
@@ -1415,9 +1510,171 @@ impl ChatView {
                             .text_size(px(12.5))
                             .text_color(c(FG_MUTED))
                             .whitespace_normal()
-                            .child("Hermes deletes it for good: its conversation can't be opened again or restored."),
+                            .child(format!("{label} deletes it for good: its conversation can't be opened again or restored.")),
                     )
                     .child(h_flex().justify_end().gap(px(8.)).child(cancel).child(delete)),
+            )
+            .into_any_element()
+    }
+
+    /// "New session" over the window, as claude-sessions' "New Claude session" dialog: which of the service's
+    /// agents, in which folder (typed, completed from the agent's machine, `ToService::Folders`), then Start.
+    /// A recent folder starts there at a click; a completion goes into the field. Enter starts, Esc or a click
+    /// outside cancels.
+    fn new_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(hub) = self.hub_entity() else { return div().into_any_element() };
+        let (agents, rows, old) = {
+            let h = hub.read(cx);
+            (h.agents.clone(), h.folder_rows.clone(), h.service_version < 5)
+        };
+        let typed = self.new_folder.read(cx).value().trim().to_string();
+        // rows for what is in the field now
+        let fresh = rows.filter(|(input, _, _)| input.trim() == typed);
+        let can_start = fresh.as_ref().is_some_and(|(_, _, dir)| *dir);
+        let chip = |id: SharedString, label: String, on: bool| {
+            div()
+                .id(id)
+                .h(px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(14.))
+                .border_1()
+                .text_size(px(13.))
+                .when(on, |d| d.bg(ca(ACCENT, 0.12)).border_color(ca(ACCENT, 0.6)).text_color(c(ACCENT)))
+                .when(!on, |d| d.bg(c(BG_INPUT)).border_color(c(BORDER_INPUT)).text_color(c(FG)).cursor_pointer().hover(|s| s.bg(c(SEL_OFF))))
+                .child(label)
+        };
+        let mut chips = h_flex().gap(px(6.)).flex_wrap();
+        if agents.is_empty() {
+            chips = chips.child(chip("new-agent-only".into(), self.label.clone(), true));
+        }
+        for d in agents {
+            let on = d.id == self.new_agent;
+            let id = d.id.clone();
+            chips = chips.child(chip(SharedString::from(format!("new-agent-{}", d.id)), d.label.clone(), on).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                this.new_agent = id.clone();
+                cx.notify();
+            })));
+        }
+        let mut list = v_flex();
+        let suggestions = fresh.as_ref().map(|(_, l, _)| l.clone()).unwrap_or_default();
+        for (i, sug) in suggestions.into_iter().enumerate() {
+            let path = sug.path.clone();
+            list = list.child(
+                h_flex()
+                    .id(SharedString::from(format!("new-row-{i}")))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SEL_OFF)))
+                    .child(div().flex_none().text_size(px(13.)).text_color(c(if sug.recent { ACCENT } else { FG_DIM })).child(if sug.recent { "↺" } else { "›" }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c(FG)).child(sug.path.clone()))
+                    .when(sug.recent, |d| d.child(div().flex_none().text_size(px(11.5)).text_color(c(FG_DIM)).child("recent")))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        if sug.recent {
+                            this.start_new(Some(path.clone()), cx);
+                            return;
+                        }
+                        // a completion goes in, its folders listed next
+                        let inside = format!("{}/", path.trim_end_matches('/'));
+                        this.new_folder.update(cx, |s, cx| {
+                            s.set_value(inside.clone(), window, cx);
+                            s.focus(window, cx);
+                        });
+                        if let Some(h) = this.hub_entity() {
+                            h.update(cx, |h, cx| h.ask_folders(&inside, cx));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let note = |text: String, color: u32| div().text_size(px(12.)).text_color(c(color)).whitespace_normal().child(text);
+        let mut notes = v_flex().gap(px(4.));
+        if old {
+            notes = notes.child(note("The agent service here is an older build: it starts the window's agent only, and lists no folders.".into(), WAIT));
+        } else if !typed.is_empty() && fresh.as_ref().is_some_and(|(_, _, dir)| !dir) {
+            notes = notes.child(note(format!("No folder {typed} where the agent runs."), WAIT));
+        }
+        let cancel = div()
+            .id("new-cancel")
+            .h(px(30.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .text_color(c(FG))
+            .bg(c(BG_INPUT))
+            .border_1()
+            .border_color(c(BORDER_INPUT))
+            .cursor_pointer()
+            .hover(|s| s.bg(c(SEL_OFF)))
+            .child("Cancel")
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.new_open = false;
+                cx.notify();
+            }));
+        let start = div()
+            .id("new-start")
+            .h(px(30.))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .text_size(px(13.))
+            .text_color(c(ACCENT))
+            .bg(ca(ACCENT, 0.12))
+            .border_1()
+            .border_color(ca(ACCENT, 0.6))
+            .child("Start")
+            .when(!can_start, |d| d.opacity(0.45))
+            .when(can_start, |d| {
+                d.cursor_pointer().hover(|s| s.bg(ca(ACCENT, 0.2))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_new(None, cx)))
+            });
+        div()
+            .id("new-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(ca(0x000000, 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.new_open = false;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("new-card")
+                    .w(px(520.))
+                    .p(px(18.))
+                    .gap(px(12.))
+                    .rounded(px(10.))
+                    .bg(c(BG_MENU))
+                    .border_1()
+                    .border_color(c(BORDER_INPUT))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_size(px(15.)).text_color(c(FG_STRONG)).child("New session"))
+                    .child(v_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Agent")).child(chips))
+                    .child(
+                        v_flex()
+                            .gap(px(6.))
+                            .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Folder"))
+                            .child(div().rounded(px(6.)).border_1().border_color(c(BORDER_INPUT)).bg(c(BG_INPUT)).child(Input::new(&self.new_folder).appearance(false))),
+                    )
+                    .child(div().id("new-rows").max_h(px(240.)).overflow_y_scroll().child(list))
+                    .child(notes)
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().text_size(px(11.5)).text_color(c(FG_DIM)).child("Enter starts · Esc cancels"))
+                            .child(cancel)
+                            .child(start),
+                    ),
             )
             .into_any_element()
     }
@@ -1659,7 +1916,7 @@ impl ChatView {
             .border_color(c(BORDER))
             .children(toggle)
             .child(tab("pane-chat", "Chat".into(), Pane::Chat, cx))
-            .child(tab("pane-trajectory", traj_label, Pane::Trajectory, cx))
+            .when(self.caps(cx).api_trace, |d| d.child(tab("pane-trajectory", traj_label, Pane::Trajectory, cx)))
             .child(div().id("pane-drag").flex_1().h(px(34.)).on_mouse_down(MouseButton::Left, drag_window))
             .into_any_element()
     }
@@ -1769,8 +2026,9 @@ impl ChatView {
             State::Running => (format!("working · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), ACCENT),
             State::Closed => ("closed".to_string(), DANGER),
         };
+        // the model API calls, for an agent whose calls are followed
         let calls = self.api.calls();
-        let trace = if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() };
+        let trace = self.caps(cx).api_trace.then(|| if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() });
         // the service the session lives in: its turns go on while the window is closed
         let new_build = self.hub_entity().is_some_and(|h| h.read(cx).new_build);
         let service = self.hub_entity().map(|h| {
@@ -1797,7 +2055,7 @@ impl ChatView {
                 None => div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right").into_any_element(),
             })
             .child(div().flex_1())
-            .child(div().flex_none().text_color(c(FG_MUTED)).child(trace))
+            .when_some(trace, |d, trace| d.child(div().flex_none().text_color(c(FG_MUTED)).child(trace)))
             .when_some(service, |d, (text, color)| d.child(div().flex_none().max_w(px(420.)).truncate().text_color(c(color)).child(text)))
             .when(new_build, |d| {
                 // claude-sessions' "New build · Restart": the window goes, the sessions stay in the service
@@ -1840,16 +2098,22 @@ impl Render for ChatView {
             self.input_window = window.window_handle().window_id();
             let text = self.input.read_with(cx, |s, _| s.value().to_string());
             let q = self.traj_query.read_with(cx, |s, _| s.value().to_string());
-            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder("Message Hermes…").submit_on_enter(true));
+            let folder = self.new_folder.read_with(cx, |s, _| s.value().to_string());
+            let label = self.label.clone();
+            let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder(format!("Message {label}…")).submit_on_enter(true));
             input.update(cx, |s, cx| s.set_value(text, window, cx));
             let traj_query = cx.new(|cx| InputState::new(window, cx).placeholder("Search the trajectory"));
             traj_query.update(cx, |s, cx| s.set_value(q, window, cx));
+            let new_folder = cx.new(|cx| InputState::new(window, cx).placeholder("~/Projects/…"));
+            new_folder.update(cx, |s, cx| s.set_value(folder, window, cx));
             self.input = input;
             self.traj_query = traj_query;
+            self.new_folder = new_folder;
             self.subscribe_inputs(window, cx);
         }
         let fonts = fonts(cx);
-        let ask_delete = self.ask_delete.clone().map(|(p, sub)| self.delete_dialog(p, sub, cx));
+        let ask_delete = self.ask_delete.clone().map(|(key, p, sub)| self.delete_dialog(key, p, sub, cx));
+        let new_dialog = self.new_open.then(|| self.new_dialog(cx));
         let tree = (!self.tree_hidden(cx)).then(|| self.tree(cx));
         let main = self.main_pane(cx);
         let body = match (tree, self.inspector(cx)) {
@@ -1878,7 +2142,10 @@ impl Render for ChatView {
             .text_size(px(13.5))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let k = &e.keystroke;
-                if k.key == "escape" && this.ask_delete.is_some() {
+                if k.key == "escape" && this.new_open {
+                    this.new_open = false;
+                    cx.notify();
+                } else if k.key == "escape" && this.ask_delete.is_some() {
                     this.ask_delete = None;
                     cx.notify();
                 } else if k.key == "escape" && this.menu.is_some() {
@@ -1893,6 +2160,7 @@ impl Render for ChatView {
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))
             .when_some(ask_delete, |d, dialog| d.child(deferred(dialog).with_priority(3)))
+            .when_some(new_dialog, |d, dialog| d.child(deferred(dialog).with_priority(3)))
             .when(self.menu.is_some(), |d| {
                 // under the open menu (drawn above it): a click anywhere else closes it and does nothing more
                 d.child(
@@ -2203,11 +2471,7 @@ fn menu_separator() -> Div {
     div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(c(BORDER_INPUT))
 }
 
-/// Where Hermes compacts a window of `size` tokens at `threshold`: under 512k never below 75%
-/// (`_effective_threshold_percent` in Hermes's context_compressor.py).
-fn compact_at(threshold: f64, size: u64) -> f64 {
-    if size > 0 && size < 512_000 { threshold.max(0.75) } else { threshold }
-}
+use crate::agents::hermes::compact_at;
 
 fn button(id: &'static str, label: &str, color: u32, tint: bool) -> Stateful<Div> {
     div()

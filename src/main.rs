@@ -1,6 +1,8 @@
 //! agent-client: a small native chat client for ACP agents (Hermes first).
 //!
-//!   agent-client [--cwd DIR] [-- AGENT COMMAND...]            the chat window (default agent: hermes-acp)
+//!   agent-client [--cwd DIR] [--agent ID] [-- AGENT COMMAND...]   the chat window
+//!       New sessions run the agent the service lists as ID (hermes, claude, openclaw: `agents.rs`), else
+//!       AGENT COMMAND, else the service's first agent (Hermes when it has one); `+` picks any of its agents.
 //!       The sessions live in the agent service (`daemon.rs`) on the agent's machine, not in the window: the window
 //!       connects to it (starting it when none runs), lists its sessions and shows them live. A session opens in
 //!       DIR when the service has none. `-- ssh [opts] HOST CMD`: the service runs on HOST (reached with
@@ -18,8 +20,10 @@
 //! e.g. from the Mac, Hermes on the HP laptop: agent-client -- ssh hp hermes-acp
 
 mod acp;
+mod agents;
 mod api;
 mod daemon;
+mod folders;
 mod hub;
 mod icons;
 mod log;
@@ -40,6 +44,8 @@ use agent_client_protocol::v1::schema::PermissionOptionKind;
 
 struct Args {
     agent: Vec<String>,
+    /// `--agent ID`: one of the service's agents, for new sessions
+    agent_id: String,
     cwd: PathBuf,
     probe: Option<String>,
     allow: bool,
@@ -52,6 +58,7 @@ struct Args {
 fn args() -> Args {
     let mut a = Args {
         agent: vec![],
+        agent_id: String::new(),
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         probe: None,
         allow: false,
@@ -65,6 +72,7 @@ fn args() -> Args {
         match s.as_str() {
             "--" => a.agent.extend(it.by_ref()),
             "--cwd" => a.cwd = it.next().map(PathBuf::from).unwrap_or(a.cwd),
+            "--agent" => a.agent_id = it.next().unwrap_or_default(),
             "--probe" => a.probe = it.next(),
             "--allow" => a.allow = true,
             "--trace" => a.trace = it.next().map(PathBuf::from),
@@ -77,13 +85,16 @@ fn args() -> Args {
             }
         }
     }
-    if a.agent.is_empty() {
+    // a probe runs an agent itself; a window leaves the choice to the service
+    if a.agent.is_empty() && a.probe.is_some() {
         a.agent = vec!["hermes-acp".into()];
     }
     a
 }
 
 fn main() {
+    // started from a Claude session's shell: its agents (a Claude Code among them) must not run as its child
+    agents::claude::drop_parent_markers();
     match std::env::args().nth(1).as_deref() {
         Some("daemon") => std::process::exit(daemon::run()),
         Some("attach") => std::process::exit(daemon::attach()),
@@ -144,7 +155,12 @@ fn gui(a: Args) {
         cx.set_quit_mode(gpui::QuitMode::Explicit);
         // the hub outlives its window: closed to the tray, the window goes, the hub (its state and the
         // service connection) goes on, and a new window is made around it
-        let hub = cx.new(|cx| hub::Hub::new(target, agent, launch, cwd, host, cx));
+        let agent_id = a.agent_id.clone();
+        let hub = cx.new(|cx| {
+            let mut h = hub::Hub::new(target, agent, launch, cwd, host, cx);
+            h.agent_id = agent_id;
+            h
+        });
         tray::start();
         open_window(hub.clone(), cx).detach_and_log_err(cx);
         // with a tray, closing the window ends only the window (the tray icon brings it back); without
@@ -251,7 +267,7 @@ fn open_window(hub: gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> gpui::Task<an
 fn probe(a: Args, prompt: String) {
     let (ev_tx, ev_rx) = async_channel::unbounded();
     let (cmd_tx, cmd_rx) = async_channel::unbounded();
-    acp::spawn(a.agent.clone(), a.cwd.clone(), None, a.api_trace, ev_tx, cmd_rx);
+    acp::spawn(a.agent.clone(), agents::Kind::detect(&a.agent), a.cwd.clone(), None, a.api_trace, ev_tx, cmd_rx);
     let mut trace = a.trace.as_ref().map(|p| std::fs::File::create(p).expect("trace file"));
     let mut thread = thread::Thread::default();
     let mut api = api::ApiTrace::default();
@@ -269,7 +285,7 @@ fn probe(a: Args, prompt: String) {
                     let _ = writeln!(f, "{}\t{d}\t{line}", stamp(t0));
                 }
             }
-            acp::Event::Ready { agent, session } => {
+            acp::Event::Ready { agent, session, .. } => {
                 println!("{} ready: {agent}, session {session}", stamp(t0));
                 println!("{} > {prompt}", stamp(t0));
                 thread.push(thread::Entry::User(prompt.clone()));
@@ -320,7 +336,7 @@ fn probe(a: Args, prompt: String) {
             }
             acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
             // logged by the service only
-            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) | acp::Event::Past { .. } => {}
+            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) | acp::Event::Past { .. } | acp::Event::Deleted { .. } => {}
         }
     }
 }

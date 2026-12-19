@@ -6,8 +6,9 @@
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
 //! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds; its
 //! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp.
-//! SHOT_HISTORY puts three made-up past sessions in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's trash asks to
-//! delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
+//! SHOT_HISTORY puts three made-up past sessions of two agents in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's
+//! trash asks to delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_NEW=FOLDER opens the new-session dialog
+//! (with SHOT_SESSIONS) with FOLDER typed: one ending in `/` lists completions, one with "nope" names no folder. SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
 
 use std::path::Path;
 
@@ -156,15 +157,29 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
             v.expand_for_shot();
             v
         });
-        let mut hub = crate::hub::Hub::offline("hp", sessions, folders, "b", view);
+        let mut hub = crate::hub::Hub::offline("hp", sessions, folders, "b", view.clone());
+        let def = |id: &str, label: &str, cmd: &str| crate::proto::AgentDef { id: id.into(), label: label.into(), kind: id.into(), command: vec![cmd.into()] };
+        hub.agents = vec![def("hermes", "Hermes", "/home/datnt/.local/bin/hermes-acp"), def("claude", "Claude Code", "/usr/bin/claude-agent-acp"), def("openclaw", "OpenClaw", "/home/datnt/.local/bin/openclaw")];
         if std::env::var_os("SHOT_HISTORY").is_some() {
-            // made-up past sessions (nothing is deleted: the offline hub has no agent to run hermes through)
+            // made-up past sessions of two agents (nothing is deleted: the offline hub reaches no agent)
             let past = |id: &str, cwd: &str, title: &str, updated: &str| crate::acp::PastSession { id: id.into(), cwd: cwd.into(), title: title.into(), updated: updated.into() };
-            hub.past = Some(vec![
-                past("local-1", "/home/datnt/xfce", "Vẽ kiến trúc XFCE", "2026-12-19T09:00:00Z"),
-                past("local-2", "/home/datnt", "Weekly push plan", "2026-12-18T09:00:00Z"),
-                past("local-3", "/home/datnt/Projects/btfix", "Crawl Play reviews", "2026-12-10T09:00:00Z"),
-            ]);
+            let entry = |label: &str, id: &str, delete: bool, list: Vec<crate::acp::PastSession>| crate::hub::Past::listed(label, id, crate::proto::Caps { list: true, load: true, delete, ..Default::default() }, list);
+            hub.past.insert(
+                "hermes".into(),
+                entry("Hermes", "hermes", true, vec![past("local-1", "/home/datnt/xfce", "Vẽ kiến trúc XFCE", "2026-12-19T09:00:00Z"), past("local-3", "/home/datnt/Projects/btfix", "Crawl Play reviews", "2026-12-10T09:00:00Z")]),
+            );
+            hub.past.insert("claude".into(), entry("Claude Code", "claude", true, vec![past("c-2", "/home/datnt", "Weekly push plan", "2026-12-18T09:00:00Z")]));
+        }
+        if let Ok(folder) = std::env::var("SHOT_NEW") {
+            // the new-session dialog: Claude Code picked, the rows for what is typed
+            let row = |path: &str, recent: bool| crate::proto::Suggestion { path: path.into(), recent };
+            let rows = if folder.ends_with('/') {
+                vec![row(&format!("{folder}agent-client"), false), row(&format!("{folder}claude-sessions"), false), row(&format!("{folder}tre-term"), false)]
+            } else {
+                vec![row("~/gp-creative", true), row("~/Projects/btfix", true), row("~/Projects", false)]
+            };
+            hub.folder_rows = Some((folder.clone(), rows, !folder.contains("nope")));
+            view.update(cx, |v, cx| v.show_new_for_shot("claude", &folder, window, cx));
         }
         hub
     });

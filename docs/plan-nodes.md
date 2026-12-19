@@ -41,9 +41,9 @@ window ──socket──► node ──ssh -T hp agent-client attach──► n
   claude-sessions has it; and whether agent-client replaces claude-sessions or the two stay side by side.
   Recommendation: the ACP adapter. Every other agent here speaks ACP and the window draws a structured chat;
   claude-sessions stays the terminal app until this one does what the user opens claude-sessions for.
-- **To check before phase 1:** the Claude Code ACP adapter's current package (Zed's, built on the Claude Agent SDK)
-  and whether it runs on Claude Code's own login or needs an API key (billed per token); OpenClaw's ACP bridge
-  (`openclaw acp`, into its gateway).
+- **Checked in phase 1:** the Claude Code adapter is `@agentclientprotocol/claude-agent-acp` (0.118.1, npm,
+  `claude-agent-acp`); it runs on Claude Code's own login (`claude auth status`), no API key. OpenClaw's bridge is
+  `openclaw acp`, into its gateway on that machine.
 
 ## Where the code is
 
@@ -56,8 +56,7 @@ Already there:
 Missing:
 - **One window is one target** (`hub.rs:25` `Target`). A remote folder is listed over an ssh of its own
   (`hub.rs:330` `list_folder`).
-- **Hermes code sits in the node:** its settings through `hermes config` (`daemon.rs:482` `agent_settings`, `:500`
-  `hermes_cli`), the API trace follower (`api.rs:447` `follow`, which tails Hermes's `events.jsonl`).
+- ~~Hermes code sits in the node~~: moved to `src/agents/hermes.rs` in phase 1.
 - **No machine in the protocol:** a sid is unique within one node only.
 
 ## Phases
@@ -103,7 +102,55 @@ The plan as written:
   measured before and after; a node restarted keeps its session list and their history (continuing one opens
   the agent's session again with `session/load`).
 
-### 1. Adapters
+### 1. Adapters (built 2026-12-19)
+
+What was built, and how it differs from the plan below:
+- `src/agents/`: `mod.rs` (the kinds, the agents found and `agents.toml`, what each has), `hermes.rs` (settings,
+  automatic compaction, the API trace follower, deleting through `hermes sessions delete`), `claude.rs` (the
+  adapter's command; a Claude Code parent's environment markers are dropped when agent-client starts, or a
+  Claude Code under it runs as that session's child), `openclaw.rs` (deleting through `openclaw sessions delete`;
+  its listed ids). Nothing Hermes-specific is left outside `agents/hermes.rs` but the window's words for it
+  (the compaction menu, which shows only when the agent has settings).
+- The agents a node runs: the ones found where it runs (`hermes-acp`, `claude-agent-acp`, `openclaw acp`: PATH,
+  `~/.local/bin`, `~/.npm-global/bin`, `/opt/homebrew/bin`, `/usr/local/bin`), then `agents.toml` in its config
+  folder (`~/.config/agent-client/`, or `AGENT_CLIENT_DIR`): a `[[agent]]` with an existing id replaces it, a new
+  id adds one, `command = []` drops it.
+- Protocol v5: `Hello` lists the agents; `SessionInfo` carries its agent's id, name, kind and what it has (`Caps`:
+  API trace, settings, list, load, delete). The ACP part comes from `initialize` (`loadSession`,
+  `sessionCapabilities.list` / `.delete`); a driver adds the rest. A v4 node's sessions read as Hermes's.
+  `New` takes an agent id and a `~` folder; `Folders` asks the node for folder suggestions (claude-sessions'
+  `folders.rs`, run where the agents are); `DeletePast` deletes a past session (the driver's CLI, else ACP
+  `session/delete`).
+- The window: `+` opens a dialog (agent chips, a folder field with recent folders and completions, Enter starts);
+  HISTORY lists every agent's past sessions, newest first, with the agent's name once there are several; the
+  Trajectory tab, API CALLS and the compaction menu show only for an agent that has them. `--agent ID` picks the
+  window's agent; with neither it nor `-- COMMAND`, the node's first (Hermes where it is).
+- Not in it: the machine in `+` (phase 2: one window is still one target).
+- Checked with `scripts/agents-check.py` (a test node of its own, `AGENT_CLIENT_DIR`; `--cleanup` deletes the
+  test session from the agent's history):
+
+  | | Claude Code (Mac) | Hermes (Mac) | OpenClaw (HP) |
+  |---|---|---|---|
+  | open | ✓ 8.8 s | ✓ 5.8–17.6 s | ✓ 11.7 s (gateway up) |
+  | prompt | ✓ | ✓ | ✓ |
+  | permission allowed / denied | ✓ / ✓ (`rm -rf`) | ✓ / ✓ (a file edit, `--ask edit`) | – (never asks) |
+  | cancel mid-turn | ✓ | ✓ | ✓ |
+  | catch-up after a dropped window | ✓ | ✓ | ✓ |
+  | opened from History | ✓ | ✓ | ✓ |
+  | close | ✓ | ✓ | ✓ |
+  | delete from history | ✓ (ACP) | ✓ (CLI) | ✓ (CLI) |
+
+- What the agents do that the window can't change:
+  - Hermes asks before an edit (`edit_approval_policy=ask`), not before a shell command, `rm -rf` included.
+  - OpenClaw asks nothing: its exec mode defaults to full (`tools.exec.mode`), and `/exec ask=always` in a message
+    from the bridge changed nothing. Its approvals reach the window only if its config asks for them.
+  - OpenClaw lists a bridge session under its gateway key (`agent:main:acp-bridge:<id>`, its title the same):
+    the window matches it to the open session and shows it Untitled. `session/load` takes either id.
+  - OpenClaw loads a past session's text only, not its tool calls. Deleting one leaves its transcript archived
+    (`*.jsonl.deleted.*`) and its memory entries until `openclaw memory forget --session KEY`, which runs only
+    with the gateway stopped.
+
+The plan as written:
 
 - One driver per kind of agent, in a module of its own: its command and its extras.
   - Hermes: the settings and the API trace (moved out of `daemon.rs` and `api.rs`).
