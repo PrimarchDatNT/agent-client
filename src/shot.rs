@@ -5,7 +5,8 @@
 //! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window, SHOT_SESSIONS the
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
 //! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds.
-//! SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
+//! SHOT_HISTORY puts three made-up past sessions in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's trash asks to
+//! delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
 
 use std::path::Path;
 
@@ -63,6 +64,14 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     for at in std::env::var("SHOT_CLICK").unwrap_or_default().split(';').filter_map(point) {
         click(&mut cx, win.into(), at);
         live(&mut cx, win.into(), secs("SHOT_AFTER", if live_mode { 3. } else { 0.2 }));
+    }
+    // SHOT_HOVER=X,Y: the pointer left there (no click), for what shows on hover
+    if let Some(at) = std::env::var("SHOT_HOVER").ok().as_deref().and_then(point) {
+        let _ = cx.update_window(win.into(), |_, window, cx| {
+            let m = gpui::Modifiers::default();
+            window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+        });
+        cx.run_until_parked();
     }
     for _ in 0..3 {
         cx.update_window(win.into(), |_, window, cx| {
@@ -142,7 +151,17 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
             v.expand_for_shot();
             v
         });
-        crate::hub::Hub::offline("hp", sessions, folders, "b", view)
+        let mut hub = crate::hub::Hub::offline("hp", sessions, folders, "b", view);
+        if std::env::var_os("SHOT_HISTORY").is_some() {
+            // made-up past sessions (nothing is deleted: the offline hub has no agent to run hermes through)
+            let past = |id: &str, cwd: &str, title: &str, updated: &str| crate::acp::PastSession { id: id.into(), cwd: cwd.into(), title: title.into(), updated: updated.into() };
+            hub.past = Some(vec![
+                past("local-1", "/home/datnt/xfce", "Vẽ kiến trúc XFCE", "2026-12-19T09:00:00Z"),
+                past("local-2", "/home/datnt", "Weekly push plan", "2026-12-18T09:00:00Z"),
+                past("local-3", "/home/datnt/Projects/btfix", "Crawl Play reviews", "2026-12-10T09:00:00Z"),
+            ]);
+        }
+        hub
     });
     cx.new(|cx| Root::new(hub, window, cx))
 }

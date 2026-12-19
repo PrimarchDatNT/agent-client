@@ -118,6 +118,8 @@ pub struct ChatView {
     details_folded: bool,
     /// the composer's open menu: an option's id, or "compact"
     menu: Option<String>,
+    /// "Delete this session?" open for a HISTORY session (with its place and age, as its row shows them)
+    ask_delete: Option<(PastSession, String)>,
     /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
     /// couldn't be read or set; a change on its way
     settings: Vec<(String, String)>,
@@ -212,6 +214,7 @@ impl ChatView {
             folded: [false, false],
             details_folded: false,
             menu: None,
+            ask_delete: None,
             settings: vec![],
             settings_error: String::new(),
             settings_saving: false,
@@ -1138,7 +1141,7 @@ impl ChatView {
     /// "Show all"); a click opens one again with its conversation (ACP `session/load`).
     fn history(&self, mut col: Div, hub: &Entity<Hub>, cx: &mut Context<Self>) -> Div {
         const HISTORY_FEW: usize = 6;
-        let (past, error, pending, folded, all, rows) = {
+        let (past, error, pending, folded, all, rows, deleting) = {
             let h = hub.read(cx);
             let open: Vec<String> = h.sessions.iter().filter(|i| !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
             let rows: Vec<(PastSession, String, Option<Arc<crate::icons::Folder>>)> = h
@@ -1148,7 +1151,7 @@ impl ChatView {
                 .filter(|p| !open.contains(&p.id))
                 .map(|p| (p.clone(), h.place(&p.cwd), h.folders.get(&p.cwd).cloned().flatten()))
                 .collect();
-            (h.past.is_some(), h.past_error.clone(), h.past_pending, h.history_folded, h.history_all, rows)
+            (h.past.is_some(), h.past_error.clone(), h.past_pending, h.history_folded, h.history_all, rows, h.deleting.clone())
         };
         let n = rows.len();
         let badge = pending.then(|| ("listing".to_string(), ACCENT));
@@ -1211,9 +1214,40 @@ impl ChatView {
                 Some(when) => format!("{place} · {when}"),
                 None => place,
             };
+            let gone = deleting.contains(&p.id);
+            let sub_shown = if gone { "deleting…".to_string() } else { sub.clone() };
             let icon = crate::icons::session(&p.cwd, &title, folder.as_deref(), cx);
+            let row: SharedString = format!("past-{}", p.id).into();
+            // claude-sessions' trash button: shown while the row is hovered, red under the pointer
+            let trash = (!gone).then(|| {
+                let (p, sub) = (p.clone(), sub.clone());
+                div()
+                    .id(SharedString::from(format!("past-del-{}", p.id)))
+                    .flex_none()
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .font_family(fonts(cx).mono)
+                    .text_size(px(14.))
+                    .text_color(c(FG_DIM))
+                    .opacity(0.)
+                    .group_hover(row.clone(), |s| s.opacity(1.))
+                    .hover(|s| s.bg(ca(DANGER, 0.14)).text_color(c(DANGER)))
+                    // nf-fa-trash in the Nerd Font the chat uses
+                    .child("\u{f1f8}")
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.menu = None;
+                        this.ask_delete = Some((p.clone(), sub.clone()));
+                        cx.notify();
+                    }))
+            });
             col = col.child(
-                tree_row(SharedString::from(format!("past-{}", p.id)), CALL_H, false, last)
+                tree_row(row.clone(), CALL_H, false, last)
+                    .group(row.clone())
+                    .when(gone, |d| d.opacity(0.55))
                     .child(match icon {
                         Some(i) => papirus(i, 30.),
                         None => icon_box(">_", FG_DIM, 30.),
@@ -1224,9 +1258,13 @@ impl ChatView {
                             .min_w_0()
                             .gap(px(2.))
                             .child(div().truncate().text_size(px(13.5)).text_color(c(FG)).child(title))
-                            .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(sub)),
+                            .child(div().truncate().text_size(px(12.)).text_color(c(FG_DIM)).child(sub_shown)),
                     )
+                    .children(trash)
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        if gone {
+                            return;
+                        }
                         if let Some(h) = this.hub_entity() {
                             h.update(cx, |h, cx| h.open_past(&p, cx));
                         }
@@ -1250,6 +1288,80 @@ impl ChatView {
             );
         }
         col
+    }
+
+    /// "Delete this session?" over the window, as claude-sessions asks it: the session named, then what deleting
+    /// means. A click outside it or Esc cancels.
+    fn delete_dialog(&self, p: PastSession, sub: String, cx: &mut Context<Self>) -> AnyElement {
+        let title = if p.title.trim().is_empty() { "Untitled".to_string() } else { p.title.clone() };
+        let button = |id: &'static str, label: &'static str, fg: u32, bg: gpui::Hsla, hover: gpui::Hsla| {
+            div()
+                .id(id)
+                .h(px(30.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(13.))
+                .text_color(c(fg))
+                .bg(bg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .child(label)
+        };
+        let cancel = button("delete-cancel", "Cancel", FG, c(BG_INPUT), c(SEL_OFF)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            this.ask_delete = None;
+            cx.notify();
+        }));
+        let delete = button("delete-confirm", "Delete", DANGER, ca(DANGER, 0.14), ca(DANGER, 0.24)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            this.ask_delete = None;
+            if let Some(h) = this.hub_entity() {
+                h.update(cx, |h, cx| h.delete_past(&p, cx));
+            }
+            cx.notify();
+        }));
+        div()
+            .id("delete-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(ca(0x000000, 0.45))
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.ask_delete = None;
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .id("delete-card")
+                    .w(px(440.))
+                    .p(px(18.))
+                    .gap(px(12.))
+                    .rounded(px(10.))
+                    .bg(c(BG_MENU))
+                    .border_1()
+                    .border_color(c(BORDER_INPUT))
+                    // a click on the card is not a click outside it
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(div().text_size(px(15.)).text_color(c(FG_STRONG)).child("Delete this session?"))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.5)).text_color(c(FG)).whitespace_normal().child(title))
+                            .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child(sub)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(FG_MUTED))
+                            .whitespace_normal()
+                            .child("Hermes deletes it for good: its conversation can't be opened again or restored."),
+                    )
+                    .child(h_flex().justify_end().gap(px(8.)).child(cancel).child(delete)),
+            )
+            .into_any_element()
     }
 
     fn session_row(&self, info: &SessionInfo, place: String, folder: Option<Arc<crate::icons::Folder>>, last: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -1631,6 +1743,7 @@ impl Render for ChatView {
             self.subscribe_inputs(window, cx);
         }
         let fonts = fonts(cx);
+        let ask_delete = self.ask_delete.clone().map(|(p, sub)| self.delete_dialog(p, sub, cx));
         let tree = (!self.tree_hidden(cx)).then(|| self.tree(cx));
         let main = self.main_pane(cx);
         let body = match (tree, self.inspector(cx)) {
@@ -1659,7 +1772,10 @@ impl Render for ChatView {
             .text_size(px(13.5))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
                 let k = &e.keystroke;
-                if k.key == "escape" && this.menu.is_some() {
+                if k.key == "escape" && this.ask_delete.is_some() {
+                    this.ask_delete = None;
+                    cx.notify();
+                } else if k.key == "escape" && this.menu.is_some() {
                     this.menu = None;
                     cx.notify();
                 } else if k.key == "escape" && this.state == State::Running {
@@ -1670,6 +1786,7 @@ impl Render for ChatView {
             }))
             .child(div().flex_1().min_h_0().child(body))
             .child(self.status_bar(cx))
+            .when_some(ask_delete, |d, dialog| d.child(deferred(dialog).with_priority(3)))
             .when(self.menu.is_some(), |d| {
                 // under the open menu (drawn above it): a click anywhere else closes it and does nothing more
                 d.child(

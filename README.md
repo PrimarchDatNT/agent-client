@@ -15,7 +15,9 @@ tools that ran. The raw ACP traffic is there too.
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
   whole tree. Under the sessions, **HISTORY** lists the agent's other sessions, newest first (ACP
   `session/list`, asked again after turns and by Refresh): a click opens one again with its whole conversation
-  (`session/load`, which Hermes answers by replaying it), to go on with it.
+  (`session/load`, which Hermes answers by replaying it), to go on with it. Its trash button (on hover) deletes
+  one for good after asking, as claude-sessions deletes a recent session: `hermes sessions delete` on the agent's
+  machine, through its ssh when remote (ACP has no delete; Hermes can't restore one).
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact

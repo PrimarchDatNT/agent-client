@@ -77,6 +77,8 @@ pub struct Hub {
     pub past_error: String,
     pub past_pending: bool,
     past_asked: Option<std::time::Instant>,
+    /// HISTORY sessions being deleted (their ids), `hermes sessions delete` still running for them
+    pub deleting: std::collections::HashSet<String>,
     /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
     pub history_folded: bool,
     pub history_all: bool,
@@ -169,6 +171,7 @@ impl Hub {
             past_error: String::new(),
             past_pending: false,
             past_asked: None,
+            deleting: Default::default(),
             history_folded: false,
             history_all: false,
         }
@@ -219,6 +222,7 @@ impl Hub {
             past_error: String::new(),
             past_pending: false,
             past_asked: None,
+            deleting: Default::default(),
             history_folded: false,
             history_all: false,
         }
@@ -253,6 +257,48 @@ impl Hub {
         self.asked_new = true;
         self.send(ToService::New { agent: self.agent.clone(), cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone() });
         cx.notify();
+    }
+
+    /// Deletes one of the agent's past sessions for good, as claude-sessions deletes a recent one: `hermes sessions
+    /// delete --yes ID` on the agent's machine (here, or through the agent's ssh as folders are listed), then its
+    /// row goes; what went wrong shows in HISTORY. ACP has no way to delete a session, and the service needn't
+    /// know: an older service is fine.
+    pub fn delete_past(&mut self, past: &crate::acp::PastSession, cx: &mut Context<Self>) {
+        let title = if past.title.trim().is_empty() { "Untitled".to_string() } else { past.title.clone() };
+        let Some(cli) = crate::daemon::hermes_cli(&self.launch).map(crate::daemon::resolve) else {
+            self.past_error = format!("“{title}” wasn't deleted: only Hermes sessions can be deleted from here.");
+            cx.notify();
+            return;
+        };
+        // the id goes through a remote shell as it is
+        if !safe_id(&past.id) {
+            self.past_error = format!("“{title}” wasn't deleted: its id has characters a shell would read ({}).", past.id);
+            cx.notify();
+            return;
+        }
+        let id = past.id.clone();
+        self.deleting.insert(id.clone());
+        cx.notify();
+        let run = {
+            let id = id.clone();
+            cx.background_executor().spawn(async move { crate::daemon::run_cli(&cli, &["sessions", "delete", "--yes", &id]) })
+        };
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            let _ = this.update(cx, |h, cx| {
+                h.deleting.remove(&id);
+                match result {
+                    Ok(_) => {
+                        if let Some(list) = h.past.as_mut() {
+                            list.retain(|p| p.id != id);
+                        }
+                    }
+                    Err(e) => h.past_error = format!("“{title}” wasn't deleted: {e}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Asks for the agent's sessions through session `sid`: at most every 30 s unless `force`d.
@@ -524,6 +570,24 @@ fn open(target: &Target, ssh_said: Arc<std::sync::Mutex<String>>) -> Result<Tran
                 });
             }
             Ok((Box::new(stdout), Box::new(stdin), Some(child)))
+        }
+    }
+}
+
+/// An agent session id that passes through a remote shell as it is: letters, digits and `._-` ("local-3bc9…",
+/// "20261210_101500_ab12").
+fn safe_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 200 && !id.starts_with('-') && id.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn only_plain_ids_go_to_the_shell() {
+        assert!(super::safe_id("local-3bc9121d4977f10e61af5ff6e292eef83090f6fdf3287a0a65be15078465601a"));
+        assert!(super::safe_id("20261210_101500_ab12"));
+        for bad in ["", "-rf", "a b", "a;rm -rf ~", "$(id)", "x'y"] {
+            assert!(!super::safe_id(bad), "{bad}");
         }
     }
 }

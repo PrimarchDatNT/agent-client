@@ -497,7 +497,7 @@ fn agent_settings(agent: &[String], set: &[(String, String)]) -> (Vec<(String, S
 
 /// The `hermes` command beside the session's agent command, which runs where the agent does: `hermes-acp` →
 /// `hermes`, `ssh -T hp hermes-acp` → `ssh -T hp hermes`, `hermes -p work acp` → `hermes -p work`.
-fn hermes_cli(agent: &[String]) -> Option<Vec<String>> {
+pub(crate) fn hermes_cli(agent: &[String]) -> Option<Vec<String>> {
     let base = |a: &str| a.rsplit('/').next().unwrap_or(a).to_string();
     if let Some(i) = agent.iter().rposition(|a| base(a) == "hermes-acp") {
         let mut cli = agent[..i].to_vec();
@@ -513,8 +513,9 @@ fn word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
 }
 
-/// Runs `cli args` to the end (30 s at most): its output, or its last line of errors.
-fn run_cli(cli: &[String], args: &[&str]) -> Result<String, String> {
+/// Runs `cli args` to the end (30 s at most): its output, or its last line of errors (of its output when it
+/// wrote none there: `hermes sessions delete` says "No session …" on stdout).
+pub(crate) fn run_cli(cli: &[String], args: &[&str]) -> Result<String, String> {
     let child = Command::new(&cli[0])
         .args(&cli[1..])
         .args(args)
@@ -530,8 +531,8 @@ fn run_cli(cli: &[String], args: &[&str]) -> Result<String, String> {
     match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(Ok(out)) if out.status.success() => Ok(String::from_utf8_lossy(&out.stdout).into_owned()),
         Ok(Ok(out)) => {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let last = err.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            let last_line = |b: &[u8]| String::from_utf8_lossy(b).lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+            let last = Some(last_line(&out.stderr)).filter(|l| !l.is_empty()).unwrap_or_else(|| last_line(&out.stdout));
             Err(format!("{what}: {}", if last.is_empty() { out.status.to_string() } else { last }))
         }
         Ok(Err(e)) => Err(format!("{what}: {e}")),
@@ -554,7 +555,7 @@ fn section(name: &str, out: &str) -> Vec<(String, String)> {
 
 /// A bare command name looked up in PATH, then in ~/.local/bin (a service started over ssh or from the Dock
 /// may have neither on its PATH).
-fn resolve(mut agent: Vec<String>) -> Vec<String> {
+pub(crate) fn resolve(mut agent: Vec<String>) -> Vec<String> {
     if agent[0].contains('/') {
         return agent;
     }
