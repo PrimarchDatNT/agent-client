@@ -25,7 +25,10 @@ tools that ran. The raw ACP traffic is there too.
 The look (palette, fonts, tree) is the one of [claude-sessions](https://github.com/PrimarchDatNT/claude-sessions):
 Google Sans Medium for the interface and RobotoMono Nerd Font Medium for code when installed, the system fonts
 otherwise. The chat looks like a terminal: the "Materia Manjaro" profile (`#282828` behind `#EDF0F5`, its 16
-colors, the ones Claude Code's Dark Green theme prints with) and RobotoMono Nerd Font Propo Medium at 16. GPUI on Linux draws a variable font at its default weight, so there the
+colors, the ones Claude Code's Dark Green theme prints with) and RobotoMono Nerd Font Propo Medium at 16. Its
+background and text are claude-sessions' terminal ones when its `~/.config/claude-sessions/terminal.toml` sets
+them (`background`, `foreground`; read, never written, and followed within 2 s when saved), and the prompt box has
+a `#41c77c` border. GPUI on Linux draws a variable font at its default weight, so there the
 static instances come first: install them as the family "Google Sans Static" (e.g.
 `~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf`). While the agent works, a braille spinner
 (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on.

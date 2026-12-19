@@ -961,7 +961,7 @@ impl ChatView {
         let id = o.id.clone();
         let trigger = bar_trigger(SharedString::from(format!("pick-{}", o.id)), open)
             .when_some(prefix, |d, p| d.child(div().flex_none().child(p)))
-            .child(div().min_w_0().max_w(px(280.)).truncate().text_color(c(TERM_FG)).child(current))
+            .child(div().min_w_0().max_w(px(280.)).truncate().text_color(c(term_fg())).child(current))
             .child(caret(open))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_menu(&id, cx)));
         let menu = open.then(|| {
@@ -1020,11 +1020,11 @@ impl ChatView {
                         .h(px(5.))
                         .relative()
                         .rounded(px(3.))
-                        .bg(c(TERM_BAND))
+                        .bg(c(term_band()))
                         .child(div().h_full().w(gpui::relative(frac.max(0.02))).rounded(px(3.)).bg(c(if frac < 0.5 { TERM_DIM } else { color })))
-                        .when_some(mark, |d, m| d.child(div().absolute().top(px(-2.)).h(px(9.)).w(px(2.)).left(gpui::relative(m.clamp(0., 0.97))).bg(c(TERM_FG)))),
+                        .when_some(mark, |d, m| d.child(div().absolute().top(px(-2.)).h(px(9.)).w(px(2.)).left(gpui::relative(m.clamp(0., 0.97))).bg(c(term_fg())))),
                 )
-                .child(div().flex_none().text_color(c(if frac < 0.5 { TERM_FG } else { color })).child(format!("{}k / {}", (used + 500) / 1000, tokens_short(size))));
+                .child(div().flex_none().text_color(c(if frac < 0.5 { term_fg() } else { color })).child(format!("{}k / {}", (used + 500) / 1000, tokens_short(size))));
         }
         if !hermes {
             return Some(trigger.into_any_element());
@@ -1327,13 +1327,13 @@ impl ChatView {
         let working = self.turn_started.map(|t| (self.spinner(), t.elapsed().as_secs()));
         v_flex()
             .size_full()
-            .bg(c(TERM_BG))
+            .bg(c(term_bg()))
             .font_family(fonts.mono.clone())
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.))
             .child(self.pane_tabs(cx))
             .child(match self.pane {
-                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(TERM_SIZE)).text_color(c(TERM_FG)).child(chat).into_any_element(),
+                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(TERM_SIZE)).text_color(c(term_fg())).child(chat).into_any_element(),
                 Pane::Trajectory => div().flex_1().min_h_0().child(self.ledger_pane(cx)).into_any_element(),
             })
             .when_some(working, |d, (frame, secs)| {
@@ -1355,7 +1355,7 @@ impl ChatView {
                     .mb(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(c(BORDER_INPUT))
+                    .border_color(c(ACCENT))
                     .child(
                         h_flex()
                             .px(px(10.))
@@ -1365,7 +1365,7 @@ impl ChatView {
                             .items_start()
                             .text_size(px(TERM_SIZE))
                             .child(div().pt(px(3.)).text_color(c(TERM_DIM)).child(">"))
-                            .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).text_color(c(TERM_FG)).child(gpui_component::Sizable::with_size(Textarea::new(&self.input).appearance(false), gpui_component::Size::Large))),
+                            .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).text_color(c(term_fg())).child(gpui_component::Sizable::with_size(Textarea::new(&self.input).appearance(false), gpui_component::Size::Large))),
                     )
                     .child(self.composer_bar(cx)),
             )
@@ -1825,9 +1825,9 @@ fn bar_trigger(id: impl Into<SharedString>, open: bool) -> Stateful<Div> {
         .px(px(7.))
         .gap(px(6.))
         .rounded(px(5.))
-        .when(open, |d| d.bg(c(TERM_BAND)).text_color(c(TERM_FG)))
+        .when(open, |d| d.bg(c(term_band())).text_color(c(term_fg())))
         .cursor_pointer()
-        .hover(|s| s.bg(c(TERM_BAND)).text_color(c(TERM_FG)))
+        .hover(|s| s.bg(c(term_band())).text_color(c(term_fg())))
 }
 
 fn caret(open: bool) -> Div {
@@ -2046,7 +2046,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
     };
     let body: AnyElement = match entry {
         Entry::User(text) => gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(text))
-            .bg(c(TERM_BAND))
+            .bg(c(term_band()))
             .px(px(8.))
             .py(px(5.))
             .into_any_element(),
@@ -2054,7 +2054,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
             // inline code as Claude Code's Dark Green theme prints it in the user's terminal: green, no chip
             let code = gpui::StyleRefinement::default().text_color(c(TERM_GREEN)).bg(gpui::transparent_black());
             let md = TextView::markdown(SharedString::from(format!("agent-{ix}")), text).inline_code_style(code);
-            gutter(div().text_color(c(TERM_FG)).child("●"), div().text_color(c(TERM_FG)).child(md)).into_any_element()
+            gutter(div().text_color(c(term_fg())).child("●"), div().text_color(c(term_fg())).child(md)).into_any_element()
         }
         Entry::Thought(text) => {
             let preview: String = text.trim().lines().last().unwrap_or("").chars().take(140).collect();
@@ -2103,7 +2103,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                         .id(SharedString::from(format!("tool-{ix}")))
                         .cursor_pointer()
                         .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(c(TERM_BRIGHT)).child(name))
-                        .child(div().min_w_0().truncate().text_color(c(TERM_FG)).child(format!("({arg})")))
+                        .child(div().min_w_0().truncate().text_color(c(term_fg())).child(format!("({arg})")))
                         .on_click(toggle.clone()),
                 ))
                 .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(TERM_DIM)).child(format!("$ {}", tool.input)))))
@@ -2122,7 +2122,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         Entry::Plan(items) => v_flex()
             .w_full()
             .gap(px(2.))
-            .child(gutter(div().text_color(c(TERM_FG)).child("●"), div().font_weight(FontWeight::BOLD).text_color(c(TERM_BRIGHT)).child("Plan")))
+            .child(gutter(div().text_color(c(term_fg())).child("●"), div().font_weight(FontWeight::BOLD).text_color(c(TERM_BRIGHT)).child("Plan")))
             .children(items.into_iter().enumerate().map(|(k, i)| {
                 let (mark, color) = if i.done {
                     ("☒", FG_DIM)
@@ -2233,7 +2233,7 @@ fn section_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate:
             .px(px(10.))
             .py(px(8.))
             .rounded(px(6.))
-            .bg(c(TERM_BG))
+            .bg(c(term_bg()))
             .border_1()
             .border_color(c(if sec.style == Style::Error { 0x5a3431 } else { BORDER }))
             .font_family(fonts.mono.clone())
@@ -2283,7 +2283,7 @@ fn diff_el(text: &str, fonts: &Fonts) -> AnyElement {
         .w_full()
         .py(px(4.))
         .rounded(px(6.))
-        .bg(c(TERM_BG))
+        .bg(c(term_bg()))
         .border_1()
         .border_color(c(BORDER))
         .font_family(fonts.mono.clone())
@@ -2337,7 +2337,7 @@ fn tool_el(view: &Entity<ChatView>, at: At, tab: usize, i: usize, sec: crate::ap
                                 .px(px(10.))
                                 .py(px(8.))
                                 .rounded(px(6.))
-                                .bg(c(TERM_BG))
+                                .bg(c(term_bg()))
                                 .border_1()
                                 .border_color(c(BORDER))
                                 .font_family(fonts.mono.clone())

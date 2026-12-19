@@ -1,10 +1,15 @@
 //! The look of claude-sessions (its src/theme.rs, the file manager's dark palette): the same colors, Google Sans
 //! Medium for the interface and RobotoMono Nerd Font Medium for code, so the two apps look like one; the chat takes
-//! the colors and size of the user's terminal (`TERM_*`).
+//! the colors and size of the user's terminal (`TERM_*`), its background and text those claude-sessions' terminal
+//! draws with (`term_bg`, `term_fg`: its ~/.config/claude-sessions/terminal.toml, re-read when it changes).
 //!
 //! On Linux GPUI loads every face at its default weight (cosmic-text `get_font(id, Weight::NORMAL)`), so the
 //! variable Google Sans would draw Regular whatever weight is asked: there the static instances come first
 //! ("Google Sans Static", e.g. ~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::time::SystemTime;
 
 use gpui::{App, Global, Hsla, SharedString, px, rgb};
 use gpui_component::{Theme, ThemeMode};
@@ -30,10 +35,101 @@ pub const WAIT: u32 = 0xe8b33c;
 pub const WORK: u32 = 0x6aaef0;
 /// The chat as the user's terminal draws Claude Code: Ghostty's profile "Materia Manjaro" (~/.config/ghostty/config,
 /// copied from Apple Terminal), its 16 colors and RobotoMono Nerd Font Propo Medium at 16. Claude Code's "Dark Green"
-/// theme (dark-ansi) draws with the ANSI colors, so each role takes the ANSI color it has there.
-pub const TERM_BG: u32 = 0x282828;
+/// theme (dark-ansi) draws with the ANSI colors, so each role takes the ANSI color it has there. The background and
+/// the text are claude-sessions' when it sets them ([`term_bg`], [`term_fg`]); these are Ghostty's, for without.
+const TERM_BG_GHOSTTY: u32 = 0x282828;
 /// white (7): text
-pub const TERM_FG: u32 = 0xedf0f5;
+const TERM_FG_GHOSTTY: u32 = 0xedf0f5;
+static TERM_BG_NOW: AtomicU32 = AtomicU32::new(TERM_BG_GHOSTTY);
+static TERM_FG_NOW: AtomicU32 = AtomicU32::new(TERM_FG_GHOSTTY);
+
+/// The chat's background: claude-sessions' terminal background, else Ghostty's.
+pub fn term_bg() -> u32 {
+    TERM_BG_NOW.load(Relaxed)
+}
+
+/// The chat's text: claude-sessions' terminal foreground, else Ghostty's white.
+pub fn term_fg() -> u32 {
+    TERM_FG_NOW.load(Relaxed)
+}
+
+/// The band under the user's prompt: the background lifted by 0x10 a channel (Ghostty's 0x282828 gave 0x383838).
+pub fn term_band() -> u32 {
+    lift(term_bg(), 0x10)
+}
+
+fn lift(hex: u32, by: u32) -> u32 {
+    [16, 8, 0].iter().fold(0, |acc, shift| acc | ((((hex >> shift) & 0xff) + by).min(0xff) << shift))
+}
+
+/// "#RRGGBB" or "#RRGGBBAA" (the alpha ignored, as claude-sessions does).
+fn parse_hex(s: &str) -> Option<u32> {
+    let h = s.trim().strip_prefix('#')?;
+    if (h.len() != 6 && h.len() != 8) || !h.is_ascii() {
+        return None;
+    }
+    u32::from_str_radix(&h[..6], 16).ok()
+}
+
+/// The terminal's colors from claude-sessions' terminal.toml text: a key that is not there is Ghostty's, a file
+/// that does not parse or a color that is not "#RRGGBB" gives None (the colors in use stay).
+fn terminal_colors(text: &str) -> Option<(u32, u32)> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        background: Option<String>,
+        foreground: Option<String>,
+    }
+    let f: File = toml::from_str(text).ok()?;
+    let color = |v: Option<String>, default| v.map_or(Some(default), |s| parse_hex(&s));
+    Some((color(f.background, TERM_BG_GHOSTTY)?, color(f.foreground, TERM_FG_GHOSTTY)?))
+}
+
+fn terminal_path() -> PathBuf {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(&std::env::var("HOME").unwrap_or_default()).join(".config"));
+    base.join("claude-sessions/terminal.toml")
+}
+
+/// When claude-sessions' terminal.toml was last read.
+#[derive(Default)]
+struct TerminalFile {
+    read: bool,
+    mtime: Option<SystemTime>,
+}
+
+impl Global for TerminalFile {}
+
+/// Reads claude-sessions' terminal.toml again when it changed (read, never written; no file: Ghostty's colors) and
+/// puts its background into the theme; true when the chat's colors changed.
+pub fn reload_terminal(cx: &mut App) -> bool {
+    let path = terminal_path();
+    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+    let seen = cx.default_global::<TerminalFile>();
+    if seen.read && seen.mtime == mtime {
+        return false;
+    }
+    seen.read = true;
+    seen.mtime = mtime;
+    let colors = match std::fs::read_to_string(&path) {
+        Ok(text) => terminal_colors(&text),
+        Err(_) => Some((TERM_BG_GHOSTTY, TERM_FG_GHOSTTY)),
+    };
+    let Some((bg, fg)) = colors else { return false };
+    if (bg, fg) == (term_bg(), term_fg()) {
+        return false;
+    }
+    TERM_BG_NOW.store(bg, Relaxed);
+    TERM_FG_NOW.store(fg, Relaxed);
+    if cx.has_global::<Theme>() {
+        let t = Theme::global_mut(cx);
+        t.colors.background = c(bg);
+        t.colors.primary_foreground = c(bg);
+        Theme::sync_base(cx);
+    }
+    true
+}
+
 /// bright white (15): the user's prompt, tool names
 pub const TERM_BRIGHT: u32 = 0xfbfcfc;
 /// bright black (8): secondary text, tool results
@@ -46,8 +142,6 @@ pub const TERM_RED: u32 = 0xe7564b;
 pub const TERM_YELLOW: u32 = 0xf99948;
 /// the selection's background
 pub const TERM_SEL: u32 = 0x7f8c8d;
-/// the band under the user's prompt
-pub const TERM_BAND: u32 = 0x383838;
 /// the terminal's font size
 pub const TERM_SIZE: f32 = 16.;
 /// tool runs in the trajectory
@@ -92,6 +186,7 @@ pub fn init(cx: &mut App) {
             mono: pick(&["RobotoMono Nerd Font Propo", "RobotoMono Nerd Font", "DejaVu Sans Mono", "monospace"]),
         }
     };
+    reload_terminal(cx);
     Theme::change(ThemeMode::Dark, None, cx);
     let t = Theme::global_mut(cx);
     t.font_family = fonts.ui.clone();
@@ -102,7 +197,7 @@ pub fn init(cx: &mut App) {
     t.radius_lg = px(8.);
     t.shadow = false;
     let colors = &mut t.colors;
-    colors.background = c(TERM_BG);
+    colors.background = c(term_bg());
     colors.foreground = c(FG);
     colors.border = c(BORDER);
     colors.input = c(BORDER_INPUT);
@@ -119,7 +214,7 @@ pub fn init(cx: &mut App) {
     colors.accent_foreground = c(FG_STRONG);
     colors.primary = c(ACCENT);
     colors.primary_hover = c(ACCENT);
-    colors.primary_foreground = c(TERM_BG);
+    colors.primary_foreground = c(term_bg());
     colors.link = c(ACCENT);
     colors.link_hover = c(ACCENT);
     colors.danger = c(DANGER);
@@ -144,4 +239,30 @@ pub fn init(cx: &mut App) {
     Theme::sync_base(cx);
     cx.set_global(fonts);
     cx.set_global(crate::icons::Icons::new());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TERM_BG_GHOSTTY, TERM_FG_GHOSTTY, lift, parse_hex, terminal_colors};
+
+    #[test]
+    fn claude_sessions_terminal_toml_sets_the_chat_colors() {
+        // the user's file as claude-sessions writes it: comments, the alpha form, a key this app does not use
+        let text = "# The terminal's own colors\nforeground = \"#D1D1D1\"\nbackground = \"#191919\"\nfont-size = 17\n";
+        assert_eq!(terminal_colors(text), Some((0x191919, 0xd1d1d1)));
+        assert_eq!(terminal_colors("background = \"#191919CC\""), Some((0x191919, TERM_FG_GHOSTTY)), "alpha ignored, no foreground: Ghostty's");
+        assert_eq!(terminal_colors(""), Some((TERM_BG_GHOSTTY, TERM_FG_GHOSTTY)));
+        assert_eq!(terminal_colors("background = \"red\""), None, "a color that is not #RRGGBB keeps the colors in use");
+        assert_eq!(terminal_colors("background = "), None, "a file being edited keeps the colors in use");
+    }
+
+    #[test]
+    fn hex_and_band() {
+        assert_eq!(parse_hex(" #282828 "), Some(0x282828));
+        assert_eq!(parse_hex("282828"), None);
+        assert_eq!(parse_hex("#2828"), None);
+        assert_eq!(lift(0x282828, 0x10), 0x383838, "Ghostty's band as before");
+        assert_eq!(lift(0x191919, 0x10), 0x292929);
+        assert_eq!(lift(0xf8f8f8, 0x10), 0xffffff);
+    }
 }

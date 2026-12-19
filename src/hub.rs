@@ -105,6 +105,23 @@ impl Hub {
             }
         })
         .detach();
+        // the chat's background and text follow claude-sessions' terminal.toml when it is saved
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let hub_gone = this
+                    .update(cx, |_, cx| {
+                        if reload_terminal(cx) {
+                            cx.refresh_windows();
+                        }
+                    })
+                    .is_err();
+                if hub_gone {
+                    return;
+                }
+            }
+        })
+        .detach();
         // the path as started: on Linux current_exe() later names the replaced file "(deleted)"
         let exe = std::env::current_exe().ok();
         if let Some(path) = exe.clone() {
