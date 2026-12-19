@@ -41,14 +41,9 @@ pub fn rx() -> &'static Receiver<Ask> {
     &asks().rx
 }
 
-/// One D-Bus name per target — local is one, each ssh host is one — as D-Bus spells the last element: the
-/// prefix (command, options and host) hashed, never a host name as given.
-pub fn dbus_name(target: &crate::hub::Target) -> String {
-    match target {
-        crate::hub::Target::Local => local_name(std::env::var("AGENT_CLIENT_DIR").ok().as_deref()),
-        // an element of a well-known name may not start with a digit: the bus refuses "…AgentClient.123"
-        crate::hub::Target::Remote(prefix) => format!("io.github.AgentClient.h{:016x}", fnv1a(&prefix.join(" "))),
-    }
+/// The app's D-Bus name: one app per service here (the other machines come through it, `machines.rs`).
+pub fn dbus_name() -> String {
+    local_name(std::env::var("AGENT_CLIENT_DIR").ok().as_deref())
 }
 
 /// The local target's name. One app per agent service: a service of its own (`AGENT_CLIENT_DIR`, as a test
@@ -336,25 +331,5 @@ mod tests {
         assert_eq!(a, local_name(Some("/tmp/test-a")));
         #[cfg(target_os = "linux")]
         assert!(zbus::names::WellKnownName::try_from(a.as_str()).is_ok(), "{a}");
-    }
-
-    #[test]
-    fn each_remote_target_has_its_own_name() {
-        let a = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "hp".into()]));
-        let b = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "mac".into()]));
-        assert_ne!(a, b);
-        assert_ne!(a, dbus_name(&crate::hub::Target::Local));
-        // the same target, however written, takes the same name
-        assert_eq!(a, dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "hp".into()])));
-    }
-
-    #[test]
-    fn remote_name_is_a_valid_dbus_element() {
-        let n = dbus_name(&crate::hub::Target::Remote(vec!["ssh".into(), "-p".into(), "22".into(), "host".into()]));
-        let last = n.rsplit('.').next().unwrap();
-        assert!(last.starts_with(|c: char| c.is_ascii_alphabetic()), "{n}: an element may not start with a digit");
-        assert!(last.chars().all(|c| c.is_ascii_alphanumeric()));
-        #[cfg(target_os = "linux")]
-        assert!(zbus::names::WellKnownName::try_from(n.as_str()).is_ok(), "{n}");
     }
 }

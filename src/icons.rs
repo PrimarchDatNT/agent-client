@@ -208,7 +208,7 @@ impl Rules {
 
 /// What the rules look at, on the agent's machine: the home folder, and the session's folder with the ones above
 /// it up to its git root (at most `UP`, never the home folder or above it), each with the names in it.
-#[derive(Clone, Default, Debug, PartialEq)]
+#[derive(Clone, Default, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Folder {
     pub home: String,
     /// (path, names in it), the session's folder first; none for the home folder itself

@@ -1,14 +1,18 @@
 //! agent-client: a small native chat client for ACP agents (Hermes first).
 //!
-//!   agent-client [--cwd DIR] [--agent ID] [-- AGENT COMMAND...]   the chat window
-//!       New sessions run the agent the service lists as ID (hermes, claude, openclaw: `agents.rs`), else
-//!       AGENT COMMAND, else the service's first agent (Hermes when it has one); `+` picks any of its agents.
-//!       The sessions live in the agent service (`daemon.rs`) on the agent's machine, not in the window: the window
-//!       connects to it (starting it when none runs), lists its sessions and shows them live. A session opens in
-//!       DIR when the service has none. `-- ssh [opts] HOST CMD`: the service runs on HOST (reached with
-//!       `ssh [opts] HOST agent-client attach`) and runs CMD there.
+//!   agent-client [--host HOST] [--agent ID] [--cwd DIR] [-- AGENT COMMAND...]   the chat window
+//!       The sessions live in the agent service (`daemon.rs`) on this machine, not in the window: the window
+//!       connects to it (starting it when none runs), lists its sessions and shows them live. The service also
+//!       reaches the services of other machines (`machines.rs`) and passes their sessions on: `--host HOST` is
+//!       one more for it to reach (`ssh -T HOST`, or its line in `machines.toml`), and the machine of new
+//!       sessions. New sessions run the agent its service lists as ID (hermes, claude, openclaw: `agents.rs`), else
+//!       AGENT COMMAND, else that service's first agent; `+` picks any machine and any of its agents. A session
+//!       opens in DIR (on HOST: its home, unless given) when that machine has none running.
+//!       `-- ssh [opts] HOST CMD` (before v6 the window ran ssh itself) reads as `--host HOST -- CMD`, reached
+//!       with `ssh [opts] HOST`.
 //!   agent-client daemon                                       the agent service itself (started on demand)
-//!   agent-client attach                                       stdio joined to this machine's service (for ssh)
+//!   agent-client attach                                       stdio joined to this machine's service (what
+//!                                                             another machine's service runs over ssh)
 //!   agent-client --shot OUT.png [--replay TRACE]             (built with --features shot) the window rendered
 //!       headless into a PNG, no window opens: a recorded --trace replayed, else a made-up conversation
 //!   agent-client --probe PROMPT [--allow] [--trace FILE] [--cwd DIR] [-- AGENT COMMAND...]
@@ -17,7 +21,7 @@
 //!       the session's model API trace lines go to FILE too (direction `api`)
 //!   --no-api-trace: don't follow the model API trace that Hermes's api-trace plugin writes (hermes-plugin/)
 //!
-//! e.g. from the Mac, Hermes on the HP laptop: agent-client -- ssh hp hermes-acp
+//! e.g. from the Mac, Hermes on the HP laptop: agent-client --host hp --agent hermes
 
 mod acp;
 mod agents;
@@ -27,6 +31,7 @@ mod folders;
 mod hub;
 mod icons;
 mod log;
+mod machines;
 mod notify;
 mod proto;
 #[cfg(feature = "shot")]
@@ -46,7 +51,11 @@ struct Args {
     agent: Vec<String>,
     /// `--agent ID`: one of the service's agents, for new sessions
     agent_id: String,
+    /// `--host HOST`: the machine of new sessions
+    host: String,
     cwd: PathBuf,
+    /// `--cwd` was given
+    cwd_given: bool,
     probe: Option<String>,
     allow: bool,
     trace: Option<PathBuf>,
@@ -59,6 +68,8 @@ fn args() -> Args {
     let mut a = Args {
         agent: vec![],
         agent_id: String::new(),
+        host: String::new(),
+        cwd_given: false,
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
         probe: None,
         allow: false,
@@ -71,7 +82,11 @@ fn args() -> Args {
     while let Some(s) = it.next() {
         match s.as_str() {
             "--" => a.agent.extend(it.by_ref()),
-            "--cwd" => a.cwd = it.next().map(PathBuf::from).unwrap_or(a.cwd),
+            "--cwd" => {
+                a.cwd = it.next().map(PathBuf::from).unwrap_or(a.cwd);
+                a.cwd_given = true;
+            }
+            "--host" => a.host = it.next().unwrap_or_default(),
             "--agent" => a.agent_id = it.next().unwrap_or_default(),
             "--probe" => a.probe = it.next(),
             "--allow" => a.allow = true,
@@ -135,14 +150,15 @@ fn dock_icon() {
 fn gui(a: Args) {
     use gpui::prelude::*;
 
-    // the service runs where the agent does: here, or on the ssh host, with the command that follows the host
-    let (target, agent) = match api::ssh_prefix(&a.agent) {
-        Some(prefix) => (hub::Target::Remote(prefix.clone()), a.agent[prefix.len()..].to_vec()),
-        None => (hub::Target::Local, a.agent.clone()),
+    // `-- ssh [opts] HOST CMD`: the machine HOST, reached with that prefix, running CMD
+    let (machine, command, agent) = match api::ssh_prefix(&a.agent) {
+        Some(prefix) => (machines::name_of(&api::host(&a.agent)), prefix.clone(), a.agent[prefix.len()..].to_vec()),
+        None => (a.host.clone(), vec![], a.agent.clone()),
     };
-    let (launch, cwd, host) = (a.agent.clone(), a.cwd.display().to_string(), api::host(&a.agent));
-    // one app per target: a second start asks the first to show its window and leaves
-    if !tray::first_instance(&tray::dbus_name(&target)) {
+    // on another machine, the home there unless a folder was given
+    let cwd = if !machine.is_empty() && !a.cwd_given { "~".to_string() } else { a.cwd.display().to_string() };
+    // one app per service: a second start asks the first to show its window and leaves
+    if !tray::first_instance(&tray::dbus_name()) {
         return;
     }
     gpui_platform::application().run(move |cx| {
@@ -157,7 +173,7 @@ fn gui(a: Args) {
         // service connection) goes on, and a new window is made around it
         let agent_id = a.agent_id.clone();
         let hub = cx.new(|cx| {
-            let mut h = hub::Hub::new(target, agent, launch, cwd, host, cx);
+            let mut h = hub::Hub::new(agent, machine, command, cwd, cx);
             h.agent_id = agent_id;
             h
         });

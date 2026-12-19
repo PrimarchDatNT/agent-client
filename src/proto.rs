@@ -1,5 +1,7 @@
 //! What the window and the agent service (`daemon.rs`) say to each other: one JSON object per line, over the
-//! service's Unix socket, or over `ssh HOST agent-client attach` when the service runs on the agent's machine.
+//! service's Unix socket. A service says the same to another service: one that reaches other machines
+//! (`machines.rs`) runs `ssh HOST agent-client attach` and passes their sessions on, each `sid` written
+//! `MACHINE/sid` (v6).
 //!
 //! Every session's events are logged in the service with a sequence number. A window attaches to a session
 //! with the first number it lacks and gets the logged events from there on, then the new ones as they come:
@@ -15,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 6;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -35,6 +37,10 @@ pub enum ToService {
         /// which an older service runs (v5). A `cwd` starting with `~` is under the home there (v5)
         #[serde(default)]
         id: String,
+        /// the machine it runs on (`MachineInfo::name`), empty for the service's own; `id` is one of that
+        /// machine's agents (v6)
+        #[serde(default)]
+        machine: String,
     },
     /// the agent's sessions (ACP `session/list`) through this session's connection, logged in it as
     /// `Event::Past` (v3)
@@ -70,6 +76,24 @@ pub enum ToService {
         input: String,
         #[serde(default)]
         recent: Vec<String>,
+        /// on that machine (v6)
+        #[serde(default)]
+        machine: String,
+    },
+    /// a machine to reach, if the service doesn't already (the window's `--host`): `command` the prefix that
+    /// reaches it, empty for the service's own (its `machines.toml`, else `ssh -T NAME`); answered with
+    /// `Machines` (v6)
+    Machine {
+        name: String,
+        #[serde(default)]
+        command: Vec<String>,
+    },
+    /// a session folder and the folders above it, for its icon (`icons::Folder`), on that machine: answered with
+    /// `Listing` (v6)
+    Listing {
+        #[serde(default)]
+        machine: String,
+        dir: String,
     },
 }
 
@@ -82,7 +106,15 @@ pub enum FromService {
         pid: u32,
         #[serde(default)]
         agents: Vec<AgentDef>,
+        /// its machine's name (the host name, or `AGENT_CLIENT_NAME`) (v6)
+        #[serde(default)]
+        name: String,
+        /// the machines it reaches (v6)
+        #[serde(default)]
+        machines: Vec<MachineInfo>,
     },
+    /// the machines it reaches, whenever one of them changes (v6)
+    Machines { list: Vec<MachineInfo> },
     /// every session the service holds, sent after Hello and whenever one changes
     Sessions { list: Vec<SessionInfo> },
     /// `at`: when the service logged it, in ms since the epoch
@@ -104,6 +136,15 @@ pub enum FromService {
         list: Vec<Suggestion>,
         #[serde(default)]
         dir: bool,
+        #[serde(default)]
+        machine: String,
+    },
+    /// `dir` listed on `machine`; None when it can't be (v6)
+    Listing {
+        #[serde(default)]
+        machine: String,
+        dir: String,
+        folder: Option<crate::icons::Folder>,
     },
     Err { msg: String },
 }
@@ -140,6 +181,37 @@ pub struct Caps {
     /// it deletes one of them for good: HISTORY's trash button
     #[serde(default)]
     pub delete: bool,
+}
+
+/// A machine a service reaches (`machines.rs`), and how its link is.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+pub struct MachineInfo {
+    /// as this service calls it ("hp"): the `MACHINE` of its sessions' `MACHINE/sid`
+    pub name: String,
+    /// the prefix that reaches it (`ssh -T hp`)
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub state: Link,
+    /// why it can't be reached, when it can't
+    #[serde(default)]
+    pub why: String,
+    /// its service's own name and version, and its agents (its Hello)
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub agents: Vec<AgentDef>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Link {
+    #[default]
+    Connecting,
+    Up,
+    /// lost, or never made: tried again every 2 s
+    Down,
 }
 
 /// A row under the new-session field.
@@ -204,6 +276,9 @@ pub struct SessionInfo {
     /// what it has; None from a service older than v5, which ran Hermes only (v5)
     #[serde(default)]
     pub caps: Option<Caps>,
+    /// the machine it runs on, as the service calls it (`MachineInfo::name`); empty: the service's own (v6)
+    #[serde(default)]
+    pub machine: String,
 }
 
 impl SessionInfo {
@@ -220,9 +295,10 @@ impl SessionInfo {
         if self.caps.is_none() { "Hermes".into() } else { "Agent".into() }
     }
 
-    /// Which agent it is, for the agent's past sessions: its id, else its command.
+    /// Which agent it is, for the agent's past sessions: its id (else its command) on its machine.
     pub fn agent_key(&self) -> String {
-        if self.agent_id.is_empty() { self.agent.join(" ") } else { self.agent_id.clone() }
+        let agent = if self.agent_id.is_empty() { self.agent.join(" ") } else { self.agent_id.clone() };
+        if self.machine.is_empty() { agent } else { format!("{}/{agent}", self.machine) }
     }
 }
 

@@ -3,13 +3,13 @@
 //! a chat view per session opened in this window. The hub is the window's root view: it shows the selected
 //! session's view, whose tree lists the others.
 //!
-//! Where the service runs: here for a local agent; for `-- ssh [opts] HOST CMD` on HOST, reached with
-//! `ssh [opts] HOST agent-client attach` (`$HOME/.local/bin/agent-client` there, or `AGENT_CLIENT_REMOTE`),
-//! so a session on the HP goes on while the Mac sleeps or the network drops.
+//! The service is this machine's. The sessions of other machines come through it (`machines.rs`): the window
+//! names a machine (`--host hp`) and the service reaches it, so a session on the HP goes on while the Mac sleeps
+//! or the network drops, and the window holds no ssh.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::process::{Child, Command, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -18,16 +18,9 @@ use gpui::{Context, Entity, FontWeight, SharedString, Window, div, px};
 
 use crate::acp::PastSession;
 use crate::icons::Folder;
-use crate::proto::{AgentDef, Caps, FromService, SessionInfo, Status, Suggestion, ToService, VERSION};
+use crate::proto::{AgentDef, Caps, FromService, Link, MachineInfo, SessionInfo, Status, Suggestion, ToService, VERSION};
 use crate::style::*;
 use crate::ui::ChatView;
-
-#[derive(Clone, Debug)]
-pub enum Target {
-    Local,
-    /// `ssh [options] HOST`
-    Remote(Vec<String>),
-}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Conn {
@@ -61,16 +54,21 @@ async fn yield_now() {
 }
 
 pub struct Hub {
-    target: Target,
-    /// the agent command of new sessions, as the service's machine runs it (empty: the service's choice)
+    /// the agent command of new sessions, as their machine runs it (empty: the service's choice)
     agent: Vec<String>,
-    /// one of the service's agents (`AgentDef::id`) for new sessions, in place of `agent` (`--agent`)
+    /// one of the agents of that machine (`AgentDef::id`) for new sessions, in place of `agent` (`--agent`)
     pub agent_id: String,
-    /// the command as given (with its ssh part): folders are listed through it
-    launch: Vec<String>,
+    /// the machine of new sessions (`--host`; empty: the service's own), and the prefix that reaches it when the
+    /// window gave one (`-- ssh -T hp CMD`)
+    pub machine: String,
+    machine_command: Vec<String>,
     /// the folder of a new session when none is selected
     cwd: String,
+    /// this machine's name, as its service says it
     pub host: String,
+    /// the machines the service reaches (its Hello, then `Machines`)
+    pub machines: Vec<MachineInfo>,
+    /// a session list came while the window's machine was reached: its sessions are in it
     out: Option<mpsc::Sender<String>>,
     pub conn: Conn,
     pub sessions: Vec<SessionInfo>,
@@ -78,8 +76,9 @@ pub struct Hub {
     views: HashMap<String, Entity<ChatView>>,
     /// the text being typed in a view the service reset (`FromService::Reset`), for the view made again
     drafts: HashMap<String, String>,
-    /// each session folder's listing, for its icon (None while it is listed)
-    pub folders: HashMap<String, Option<Arc<Folder>>>,
+    machine_listed: bool,
+    /// each session folder's listing, for its icon (None while it is listed), by `folder_key`
+    folders: HashMap<String, Option<Arc<Folder>>>,
     /// a New sent from here: its Opened selects the session
     asked_new: bool,
     /// the first list came: a service with no session got one then
@@ -99,10 +98,11 @@ pub struct Hub {
     pub deleting: std::collections::HashSet<String>,
     /// the agents the service runs (its Hello), the first one its default; none from a service before v5
     pub agents: Vec<AgentDef>,
-    /// the new-session dialog's rows: the input they are for, the rows, whether the input names a folder
-    pub folder_rows: Option<(String, Vec<Suggestion>, bool)>,
-    /// the input the last rows were asked for
-    folders_asked: String,
+    /// the new-session dialog's rows: the machine and input they are for, the rows, whether the input names a
+    /// folder there
+    pub folder_rows: Option<(String, String, Vec<Suggestion>, bool)>,
+    /// the machine and input the last rows were asked for
+    folders_asked: (String, String),
     /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
     pub history_folded: bool,
     pub history_all: bool,
@@ -112,6 +112,8 @@ pub struct Hub {
 /// `Event::Past`), and how to open or delete one.
 pub struct Past {
     pub label: String,
+    /// the machine its agent runs on (`SessionInfo::machine`)
+    pub machine: String,
     /// its driver (`AgentDef::kind`)
     pub kind: String,
     /// its `AgentDef::id` and command, for a `New` that opens one of them again
@@ -130,7 +132,7 @@ pub struct Past {
 impl Past {
     /// For screenshots: an agent's list, as if it had come.
     pub fn listed(label: &str, agent_id: &str, caps: Caps, list: Vec<PastSession>) -> Past {
-        Past { label: label.into(), kind: agent_id.into(), agent_id: agent_id.into(), command: vec![], caps, list: Some(list), error: String::new(), pending: false, asked: None }
+        Past { label: label.into(), machine: String::new(), kind: agent_id.into(), agent_id: agent_id.into(), command: vec![], caps, list: Some(list), error: String::new(), pending: false, asked: None }
     }
 }
 
@@ -142,12 +144,14 @@ fn build_stamp(exe: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
 }
 
 impl Hub {
-    pub fn new(target: Target, agent: Vec<String>, launch: Vec<String>, cwd: String, host: String, cx: &mut Context<Self>) -> Self {
+    pub fn new(agent: Vec<String>, machine: String, machine_command: Vec<String>, cwd: String, cx: &mut Context<Self>) -> Self {
         cx.spawn(async move |this, cx| {
             loop {
-                let Ok(target) = this.read_with(cx, |h, _| h.target.clone()) else { return };
+                if this.read_with(cx, |_, _| ()).is_err() {
+                    return;
+                }
                 let (tx, rx) = async_channel::unbounded();
-                std::thread::Builder::new().name("service".into()).spawn(move || connection(target, tx)).expect("service thread");
+                std::thread::Builder::new().name("service".into()).spawn(move || connection(tx)).expect("service thread");
                 while let Ok(m) = rx.recv().await {
                     // what has come already goes in one update (a session's history is thousands of lines), and
                     // the window draws between batches
@@ -216,12 +220,14 @@ impl Hub {
             .detach();
         }
         Self {
-            target,
             agent,
             agent_id: String::new(),
-            launch,
+            machine,
+            machine_command,
             cwd,
-            host,
+            host: crate::machines::own_name(),
+            machines: vec![],
+            machine_listed: false,
             out: None,
             conn: Conn::Connecting,
             sessions: vec![],
@@ -240,7 +246,7 @@ impl Hub {
             deleting: Default::default(),
             agents: vec![],
             folder_rows: None,
-            folders_asked: String::new(),
+            folders_asked: Default::default(),
             history_folded: false,
             history_all: false,
         }
@@ -267,21 +273,23 @@ impl Hub {
 
     /// For screenshots: a hub with these sessions and folders, connected to nothing, showing `view` as `selected`.
     #[cfg(feature = "shot")]
-    pub fn offline(host: &str, sessions: Vec<SessionInfo>, folders: Vec<(String, Folder)>, selected: &str, view: Entity<ChatView>) -> Self {
+    pub fn offline(host: &str, sessions: Vec<SessionInfo>, folders: Vec<(String, String, Folder)>, selected: &str, view: Entity<ChatView>) -> Self {
         Self {
-            target: Target::Local,
             agent: vec![],
             agent_id: String::new(),
-            launch: vec![],
+            machine: String::new(),
+            machine_command: vec![],
             cwd: String::new(),
             host: host.to_string(),
+            machines: vec![],
+            machine_listed: true,
             out: None,
             conn: Conn::Up,
             sessions,
             selected: Some(selected.to_string()),
             views: HashMap::from([(selected.to_string(), view)]),
             drafts: HashMap::new(),
-            folders: folders.into_iter().map(|(cwd, f)| (cwd, Some(Arc::new(f)))).collect(),
+            folders: folders.into_iter().map(|(machine, cwd, f)| (folder_key(&machine, &cwd), Some(Arc::new(f)))).collect(),
             asked_new: false,
             listed: true,
             exe: None,
@@ -292,7 +300,7 @@ impl Hub {
             past: Default::default(),
             agents: vec![],
             folder_rows: None,
-            folders_asked: String::new(),
+            folders_asked: Default::default(),
             deleting: Default::default(),
             history_folded: false,
             history_all: false,
@@ -316,18 +324,31 @@ impl Hub {
         if self.agent.is_empty() && self.service_version < 5 { vec!["hermes-acp".into()] } else { self.agent.clone() }
     }
 
-    /// A new session of the window's agent, in the selected one's folder.
+    /// A new session of the window's agent, on the window's machine in the folder given to the window.
     pub fn new_session(&mut self, cx: &mut Context<Self>) {
-        let cwd = self.selected.as_ref().and_then(|s| self.sessions.iter().find(|i| &i.sid == s)).map_or(self.cwd.clone(), |i| i.cwd.clone());
         self.asked_new = true;
-        self.send(ToService::New { agent: self.own_agent(), cwd, load: String::new(), title: String::new(), id: self.agent_id.clone() });
+        let (cwd, machine) = (self.cwd.clone(), self.machine.clone());
+        self.send(ToService::New { agent: self.own_agent(), cwd, load: String::new(), title: String::new(), id: self.agent_id.clone(), machine });
         cx.notify();
     }
 
-    /// A new session of one of the service's agents (`AgentDef::id`; none: the window's own), in `cwd` (`~` is
-    /// the home where the service runs).
-    pub fn start(&mut self, agent_id: &str, cwd: &str, cx: &mut Context<Self>) {
-        let agent = self.agents.iter().find(|d| d.id == agent_id).map_or_else(|| self.own_agent(), |d| d.command.clone());
+    /// The agents of `machine` (empty: the service's own).
+    pub fn agents_of(&self, machine: &str) -> Vec<AgentDef> {
+        if machine.is_empty() {
+            return self.agents.clone();
+        }
+        self.machines.iter().find(|m| m.name == machine).map(|m| m.agents.clone()).unwrap_or_default()
+    }
+
+    /// The machine `name` as the service reaches it: None for the service's own (or one it doesn't know yet).
+    pub fn machine_info(&self, name: &str) -> Option<&MachineInfo> {
+        self.machines.iter().find(|m| m.name == name)
+    }
+
+    /// A new session of one of `machine`'s agents (`AgentDef::id`; none: the window's own), in `cwd` (`~` is
+    /// the home there).
+    pub fn start(&mut self, machine: &str, agent_id: &str, cwd: &str, cx: &mut Context<Self>) {
+        let agent = self.agents_of(machine).into_iter().find(|d| d.id == agent_id).map_or_else(|| self.own_agent(), |d| d.command);
         // a service before v5 knows no `~`: the home, when a listed folder told it
         let mut cwd = cwd.trim().to_string();
         if self.service_version < 5
@@ -336,15 +357,16 @@ impl Hub {
             cwd = crate::agents::expand(&cwd, std::path::Path::new(&home));
         }
         self.asked_new = true;
-        self.send(ToService::New { agent, cwd, load: String::new(), title: String::new(), id: agent_id.to_string() });
+        self.send(ToService::New { agent, cwd, load: String::new(), title: String::new(), id: agent_id.to_string(), machine: machine.to_string() });
         cx.notify();
     }
 
-    /// The session folders this window knows, newest first: the sessions', then the agents' past ones.
-    pub fn recent_folders(&self) -> Vec<String> {
-        let mut sessions: Vec<&SessionInfo> = self.sessions.iter().collect();
+    /// The session folders this window knows on `machine`, newest first: the sessions', then the agents' past
+    /// ones.
+    pub fn recent_folders(&self, machine: &str) -> Vec<String> {
+        let mut sessions: Vec<&SessionInfo> = self.sessions.iter().filter(|s| s.machine == machine).collect();
         sessions.sort_by_key(|s| std::cmp::Reverse(s.last));
-        let mut past: Vec<&PastSession> = self.past.values().filter_map(|p| p.list.as_ref()).flatten().collect();
+        let mut past: Vec<&PastSession> = self.past.values().filter(|p| p.machine == machine).filter_map(|p| p.list.as_ref()).flatten().collect();
         past.sort_by(|a, b| b.updated.cmp(&a.updated));
         let mut out: Vec<String> = vec![];
         for cwd in sessions.iter().map(|s| &s.cwd).chain(past.iter().map(|p| &p.cwd)) {
@@ -355,18 +377,18 @@ impl Hub {
         out
     }
 
-    /// The new-session dialog's rows for `input`, from the service's machine (`FromService::Folders`); a
-    /// service before v5 lists none: the recent folders that contain it, here.
-    pub fn ask_folders(&mut self, input: &str, cx: &mut Context<Self>) {
-        self.folders_asked = input.to_string();
-        let recent = self.recent_folders();
+    /// The new-session dialog's rows for `input`, from `machine` (`FromService::Folders`); a service before v5
+    /// lists none: the recent folders that contain it, here.
+    pub fn ask_folders(&mut self, machine: &str, input: &str, cx: &mut Context<Self>) {
+        self.folders_asked = (machine.to_string(), input.to_string());
+        let recent = self.recent_folders(machine);
         if self.service_version >= 5 {
-            self.send(ToService::Folders { input: input.to_string(), recent });
+            self.send(ToService::Folders { input: input.to_string(), recent, machine: machine.to_string() });
             return;
         }
         let word = input.trim().to_lowercase();
         let list = recent.into_iter().filter(|p| p.to_lowercase().contains(&word)).map(|path| Suggestion { path, recent: true }).collect();
-        self.folder_rows = Some((input.to_string(), list, !input.trim().is_empty()));
+        self.folder_rows = Some((machine.to_string(), input.to_string(), list, !input.trim().is_empty()));
         cx.notify();
     }
 
@@ -378,9 +400,9 @@ impl Hub {
             self.select(&sid, cx);
             return;
         }
-        let (agent, id) = self.past.get(key).map_or_else(|| (self.own_agent(), String::new()), |p| (p.command.clone(), p.agent_id.clone()));
+        let (agent, id, machine) = self.past.get(key).map_or_else(|| (self.own_agent(), String::new(), self.machine.clone()), |p| (p.command.clone(), p.agent_id.clone(), p.machine.clone()));
         self.asked_new = true;
-        self.send(ToService::New { agent, cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone(), id });
+        self.send(ToService::New { agent, cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone(), id, machine });
         cx.notify();
     }
 
@@ -417,6 +439,7 @@ impl Hub {
         let key = info.agent_key();
         let entry = self.past.entry(key).or_insert_with(|| Past {
             label: info.label(),
+            machine: info.machine.clone(),
             kind: info.kind.clone(),
             agent_id: info.agent_id.clone(),
             command: info.agent.clone(),
@@ -454,7 +477,7 @@ impl Hub {
     pub fn continue_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(info) = self.sessions.iter().find(|s| s.sid == sid && !s.acp.is_empty()).cloned() else { return };
         self.asked_new = true;
-        self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title, id: info.agent_id });
+        self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title, id: info.agent_id, machine: info.machine });
         self.send(ToService::Close { sid: sid.to_string() });
         cx.notify();
     }
@@ -465,6 +488,10 @@ impl Hub {
                 self.out = Some(out);
                 self.conn = Conn::Up;
                 self.send(ToService::Hello { version: VERSION });
+                // the window's machine, reached by the service from now on
+                if !self.machine.is_empty() {
+                    self.send(ToService::Machine { name: self.machine.clone(), command: self.machine_command.clone() });
+                }
                 for (sid, v) in &self.views {
                     let from = v.read(cx).last_seq() + 1;
                     self.send(ToService::Attach { sid: sid.clone(), from });
@@ -474,26 +501,36 @@ impl Hub {
                 self.out = None;
                 self.conn = Conn::Down(why);
             }
-            Incoming::Msg(FromService::Hello { version, agents, .. }) => {
+            Incoming::Msg(FromService::Hello { version, agents, name, machines, .. }) => {
                 self.service_version = version;
                 self.agents = agents;
+                if !name.is_empty() {
+                    self.host = name;
+                }
+                self.machines = machines;
             }
+            Incoming::Msg(FromService::Machines { list }) => self.machines = list,
             Incoming::Msg(FromService::Sessions { mut list }) => {
                 let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
-                if !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
-                    self.selected = list.iter().max_by_key(|s| s.last).map(|s| s.sid.clone());
+                // the window's machine's sessions are in this list once it is reached: until then, nothing is
+                // picked or opened for the window
+                let first = !self.machine_listed;
+                self.machine_listed |= self.machine.is_empty() || self.machine_info(&self.machine).is_some_and(|m| m.state == Link::Up);
+                if self.machine_listed && !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
+                    let mine = list.iter().filter(|s| s.machine == self.machine).max_by_key(|s| s.last);
+                    self.selected = mine.or_else(|| list.iter().max_by_key(|s| s.last)).map(|s| s.sid.clone());
                 }
-                // a service with nothing running (none, or only sessions closed when it last stopped): a new one,
-                // as when the window opens
-                if list.iter().all(|s| s.status == Status::Closed) && !self.listed && !self.asked_new {
-                    self.asked_new = true;
-                    self.send(ToService::New { agent: self.own_agent(), cwd: self.cwd.clone(), load: String::new(), title: String::new(), id: self.agent_id.clone() });
+                // nothing running on the window's machine (none, or only sessions closed when its service last
+                // stopped): a new one, as when the window opens
+                let idle = list.iter().filter(|s| s.machine == self.machine).all(|s| s.status == Status::Closed);
+                if self.machine_listed && first && idle && !self.asked_new {
+                    self.new_session(cx);
                 }
                 self.listed = true;
                 for s in &list {
-                    self.list_folder(&s.cwd, cx);
+                    self.list_folder(&s.machine, &s.cwd, cx);
                 }
                 // a status that changed now is worth a notification when the window is closed or not
                 // focused; the list replayed after a reconnect (same status as before) is not. The
@@ -519,7 +556,7 @@ impl Hub {
             Incoming::Msg(FromService::Event { sid, seq, at, ev }) => {
                 // the agent's sessions, for the tree's HISTORY: listed again once a session opens and after its
                 // turns (now and then), through that session's connection
-                let key = self.sessions.iter().find(|s| s.sid == sid).map(|s| s.agent_key());
+                let (key, machine) = self.sessions.iter().find(|s| s.sid == sid).map(|s| (s.agent_key(), s.machine.clone())).unzip();
                 match &*ev {
                     crate::acp::Event::Past { list, error } => {
                         if let Some(p) = key.and_then(|k| self.past.get_mut(&k)) {
@@ -527,8 +564,9 @@ impl Hub {
                             p.error = error.clone();
                             p.pending = false;
                         }
+                        let machine = machine.unwrap_or_default();
                         for p in list {
-                            self.list_folder(&p.cwd, cx);
+                            self.list_folder(&machine, &p.cwd, cx);
                         }
                     }
                     crate::acp::Event::Deleted { id, error } => {
@@ -569,43 +607,68 @@ impl Hub {
                     v.update(cx, |v, cx| v.traffic_end(cx));
                 }
             }
-            Incoming::Msg(FromService::Folders { input, list, dir }) => {
+            Incoming::Msg(FromService::Folders { input, list, dir, machine }) => {
                 // rows for what is in the field now, not for what was typed before it
-                if input == self.folders_asked {
-                    self.folder_rows = Some((input, list, dir));
+                if (&machine, &input) == (&self.folders_asked.0, &self.folders_asked.1) {
+                    self.folder_rows = Some((machine, input, list, dir));
                 }
             }
-            Incoming::Msg(FromService::Err { msg }) => eprintln!("agent-client: the service says: {msg}"),
+            Incoming::Msg(FromService::Listing { machine, dir, folder }) => {
+                self.folders.insert(folder_key(&machine, &dir), folder.map(Arc::new));
+            }
+            Incoming::Msg(FromService::Err { msg }) => {
+                eprintln!("agent-client: the service says: {msg}");
+                // a New it couldn't send (its machine is down) gets no Opened
+                if msg.contains("wasn't opened") {
+                    self.asked_new = false;
+                }
+            }
         }
         cx.notify();
     }
 
-    fn list_folder(&mut self, cwd: &str, cx: &mut Context<Self>) {
-        if self.folders.contains_key(cwd) {
+    /// A session folder on `machine` listed by the service there (`ToService::Listing`), for its icon; a service
+    /// before v6 has it listed here, by the window.
+    fn list_folder(&mut self, machine: &str, cwd: &str, cx: &mut Context<Self>) {
+        let key = folder_key(machine, cwd);
+        if self.folders.contains_key(&key) || cwd.is_empty() {
             return;
         }
-        self.folders.insert(cwd.to_string(), None);
-        let (launch, dir) = (self.launch.clone(), cwd.to_string());
-        let listing = cx.background_executor().spawn(async move { Folder::list(&launch, &dir) });
-        let cwd = cwd.to_string();
+        self.folders.insert(key.clone(), None);
+        if self.service_version >= 6 {
+            self.send(ToService::Listing { machine: machine.to_string(), dir: cwd.to_string() });
+            return;
+        }
+        let dir = cwd.to_string();
+        let listing = cx.background_executor().spawn(async move { Folder::list(&[], &dir) });
         cx.spawn(async move |this, cx| {
             let folder = listing.await.map(Arc::new);
             let _ = this.update(cx, |h, cx| {
-                h.folders.insert(cwd, folder);
+                h.folders.insert(key, folder);
                 cx.notify();
             });
         })
         .detach();
     }
 
+    /// A session folder's listing on `machine`, once it came.
+    pub fn folder(&self, machine: &str, cwd: &str) -> Option<Arc<Folder>> {
+        self.folders.get(&folder_key(machine, cwd)).cloned().flatten()
+    }
+
+    /// The name of `machine` to show: the service's own is this machine's.
+    pub fn machine_name<'a>(&'a self, machine: &'a str) -> &'a str {
+        if machine.is_empty() { &self.host } else { machine }
+    }
+
     /// "hp · ~/gp-creative": where a session runs, its folder shortened against the home there.
-    pub fn place(&self, cwd: &str) -> String {
-        let home = self.folders.get(cwd).cloned().flatten().map(|f| f.home.clone()).unwrap_or_default();
+    pub fn place(&self, machine: &str, cwd: &str) -> String {
+        let home = self.folder(machine, cwd).map(|f| f.home.clone()).unwrap_or_default();
         let short = match cwd.strip_prefix(&home) {
             Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
             _ => cwd.to_string(),
         };
-        format!("{} · {short}", self.host)
+        format!("{} · {short}", self.machine_name(machine))
     }
 }
 
@@ -618,7 +681,7 @@ impl Render for Hub {
                 && let Some(info) = self.sessions.iter().find(|s| s.sid == sid).cloned()
             {
                 let hub = cx.entity().downgrade();
-                let place = self.place(&info.cwd);
+                let place = self.place(&info.machine, &info.cwd);
                 let view = cx.new(|cx| ChatView::for_session(hub, info, place, window, cx));
                 if let Some(draft) = self.drafts.remove(&sid) {
                     view.update(cx, |v, cx| v.set_draft(draft, window, cx));
@@ -627,18 +690,23 @@ impl Render for Hub {
                 self.send(ToService::Attach { sid: sid.clone(), from: 1 });
             }
             if let Some(view) = self.views.get(&sid).cloned() {
-                view.update(cx, |v, _| v.set_place(self.place(v.cwd())));
+                let place = { let v = view.read(cx); self.place(v.machine(), v.cwd()) };
+                view.update(cx, |v, _| v.set_place(place));
                 return div().size_full().child(view).into_any_element();
             }
         }
         // no session yet: the service is starting, every session was closed, or the list with the one just
         // opened hasn't come
         let fonts = fonts(cx);
-        let (line, can_open) = match &self.conn {
-            Conn::Connecting => (format!("Connecting to the agent service ({})…", self.host), false),
-            Conn::Down(why) => (format!("The agent service ({}) can't be reached: {why}. Trying again…", self.host), false),
-            Conn::Up if self.asked_new || !self.listed || self.selected.is_some() => ("Opening a session…".to_string(), false),
-            Conn::Up => ("No session open.".to_string(), true),
+        let machine = self.machine_info(&self.machine).filter(|_| !self.machine_listed);
+        let (line, can_open) = match (&self.conn, machine) {
+            (Conn::Connecting, _) => (format!("Connecting to the agent service ({})…", self.host), false),
+            (Conn::Down(why), _) => (format!("The agent service ({}) can't be reached: {why}. Trying again…", self.host), false),
+            (Conn::Up, Some(m)) if m.state == Link::Down => (format!("{} can't be reached: {}. Trying again…", m.name, m.why), false),
+            (Conn::Up, Some(m)) => (format!("Connecting to {}…", m.name), false),
+            (Conn::Up, None) if !self.machine.is_empty() && !self.machine_listed => (format!("Connecting to {}…", self.machine), false),
+            (Conn::Up, None) if self.asked_new || !self.listed || self.selected.is_some() => ("Opening a session…".to_string(), false),
+            (Conn::Up, None) => ("No session open.".to_string(), true),
         };
         div()
             .size_full()
@@ -677,14 +745,18 @@ impl Render for Hub {
 
 // ---------------------------------------------------------------------------------------------- the connection
 
-/// One connection to the service, on its own thread: Up with the sender of lines to it, every message, then
-/// Down when it ends.
-fn connection(target: Target, events: async_channel::Sender<Incoming>) {
-    let ssh_said = Arc::new(std::sync::Mutex::new(String::new()));
-    let (reader, writer, child): (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<Child>) = match open(&target, ssh_said.clone()) {
+/// A key of `Hub::folders`: a path on a machine.
+fn folder_key(machine: &str, cwd: &str) -> String {
+    format!("{machine}\n{cwd}")
+}
+
+/// One connection to this machine's service, on its own thread: Up with the sender of lines to it, every
+/// message, then Down when it ends.
+fn connection(events: async_channel::Sender<Incoming>) {
+    let (reader, writer) = match crate::daemon::connect().and_then(|s| Ok((s.try_clone()?, s))) {
         Ok(t) => t,
         Err(e) => {
-            let _ = events.send_blocking(Incoming::Down(e));
+            let _ = events.send_blocking(Incoming::Down(e.to_string()));
             return;
         }
     };
@@ -714,53 +786,5 @@ fn connection(target: Target, events: async_channel::Sender<Incoming>) {
             break;
         }
     }
-    if let Some(mut child) = child {
-        let _ = child.kill();
-        let _ = child.wait();
-        // ssh's own last word says more ("Connection timed out", "agent-client: not found")
-        let said = ssh_said.lock().map(|s| s.clone()).unwrap_or_default();
-        if !said.is_empty() {
-            why = said;
-        }
-    }
     let _ = events.send_blocking(Incoming::Down(why));
-}
-
-type Transport = (Box<dyn Read + Send>, Box<dyn Write + Send>, Option<Child>);
-
-fn open(target: &Target, ssh_said: Arc<std::sync::Mutex<String>>) -> Result<Transport, String> {
-    match target {
-        Target::Local => {
-            let s = crate::daemon::connect().map_err(|e| e.to_string())?;
-            let r = s.try_clone().map_err(|e| e.to_string())?;
-            Ok((Box::new(r), Box::new(s), None))
-        }
-        Target::Remote(prefix) => {
-            let bin = std::env::var("AGENT_CLIENT_REMOTE").unwrap_or_else(|_| "\"$HOME/.local/bin/agent-client\"".into());
-            let mut child = Command::new(&prefix[0])
-                // a dead link is noticed within ~45 s, not at the next keypress
-                .args(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"])
-                .args(&prefix[1..])
-                .arg(format!("exec {bin} attach"))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("{}: {e}", prefix[0]))?;
-            let stdout = child.stdout.take().ok_or("no stdout")?;
-            let stdin = child.stdin.take().ok_or("no stdin")?;
-            // ssh's own complaints (host down, no agent-client there): to our stderr, the last one kept
-            if let Some(err) = child.stderr.take() {
-                std::thread::spawn(move || {
-                    for l in BufReader::new(err).lines().map_while(Result::ok) {
-                        eprintln!("agent-client: ssh: {l}");
-                        if let Ok(mut s) = ssh_said.lock() {
-                            *s = l.trim().trim_start_matches("ssh: ").to_string();
-                        }
-                    }
-                });
-            }
-            Ok((Box::new(stdout), Box::new(stdin), Some(child)))
-        }
-    }
 }

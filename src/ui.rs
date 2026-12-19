@@ -136,6 +136,8 @@ pub struct ChatView {
     /// the new-session dialog open (`+`), the agent picked in it (`AgentDef::id`), its folder field
     new_open: bool,
     new_agent: String,
+    /// the dialog's machine (`MachineInfo::name`; empty: the service's own)
+    new_machine: String,
     new_folder: Entity<InputState>,
     /// the agent's settings on its machine (`Event::Settings`): ("compression.threshold", "0.5"); why they
     /// couldn't be read or set; a change on its way
@@ -168,6 +170,8 @@ pub struct ChatView {
     place: String,
     /// the session's folder on the agent's machine, and what is in it once listed (for its icon)
     cwd: String,
+    /// that machine, as the service calls it (empty: the service's own)
+    machine: String,
     folder: Option<crate::icons::Folder>,
     session: String,
     turn_started: Option<Instant>,
@@ -241,6 +245,7 @@ impl ChatView {
             ask_delete: None,
             new_open: false,
             new_agent: String::new(),
+            new_machine: String::new(),
             new_folder,
             settings: vec![],
             settings_error: String::new(),
@@ -260,6 +265,7 @@ impl ChatView {
             label,
             place,
             cwd: info.cwd,
+            machine: info.machine,
             folder: None,
             session: String::new(),
             turn_started: None,
@@ -297,8 +303,9 @@ impl ChatView {
         let folder = cx.subscribe_in(&new_folder, window, |this: &mut Self, input, ev: &InputEvent, _, cx| match ev {
             InputEvent::Change => {
                 let text = input.read(cx).value().to_string();
+                let machine = this.new_machine.clone();
                 if let Some(h) = this.hub_entity() {
-                    h.update(cx, |h, cx| h.ask_folders(&text, cx));
+                    h.update(cx, |h, cx| h.ask_folders(&machine, &text, cx));
                 }
             }
             InputEvent::PressEnter { .. } => this.start_new(None, cx),
@@ -321,6 +328,10 @@ impl ChatView {
         &self.cwd
     }
 
+    pub fn machine(&self) -> &str {
+        &self.machine
+    }
+
     pub fn set_place(&mut self, place: String) {
         self.place = place;
     }
@@ -336,34 +347,39 @@ impl ChatView {
             .unwrap_or_else(|| SessionInfo::default().caps())
     }
 
-    /// The new-session dialog (`+`): this session's agent picked, its folder in the field, the rows for it asked.
+    /// The new-session dialog (`+`): this session's machine and agent picked, its folder in the field, the rows
+    /// for it asked.
     fn open_new(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(hub) = self.hub_entity() else { return };
-        let (agent_id, home) = {
-            let h = hub.read(cx);
-            let mine = h.sessions.iter().find(|i| i.sid == self.sid).map(|i| i.agent_id.clone()).unwrap_or_default();
-            let id = if h.agents.iter().any(|d| d.id == mine) { mine } else { h.agents.first().map(|d| d.id.clone()).unwrap_or_default() };
-            (id, h.folders.get(&self.cwd).cloned().flatten().map(|f| f.home.clone()).unwrap_or_default())
-        };
+        let home = hub.read(cx).folder(&self.machine, &self.cwd).map(|f| f.home.clone()).unwrap_or_default();
         let folder = if home.is_empty() { self.cwd.clone() } else { crate::folders::tilde(&self.cwd, std::path::Path::new(&home)) };
         self.new_open = true;
-        self.new_agent = agent_id;
         self.menu = None;
-        self.new_folder.update(cx, |s, cx| {
-            s.set_value(folder.clone(), window, cx);
-            s.focus(window, cx);
-        });
+        let mine = hub.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.agent_id.clone()).unwrap_or_default();
+        self.pick_machine(self.machine.clone(), &mine, &folder, window, cx);
+        self.new_folder.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// The dialog's machine: its agent `agent` if it has one (else its first), `folder` in the field and its
+    /// rows asked there.
+    fn pick_machine(&mut self, machine: String, agent: &str, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(hub) = self.hub_entity() else { return };
+        let agents = hub.read(cx).agents_of(&machine);
+        self.new_agent = if agents.iter().any(|d| d.id == agent) { agent.to_string() } else { agents.first().map(|d| d.id.clone()).unwrap_or_default() };
+        self.new_machine = machine.clone();
+        self.new_folder.update(cx, |s, cx| s.set_value(folder.to_string(), window, cx));
         hub.update(cx, |h, cx| {
             h.folder_rows = None;
-            h.ask_folders(&folder, cx);
+            h.ask_folders(&machine, folder, cx);
         });
         cx.notify();
     }
 
     /// For screenshots: the new-session dialog open on `agent`, with `folder` typed (the hub has its rows).
     #[cfg(feature = "shot")]
-    pub fn show_new_for_shot(&mut self, agent: &str, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn show_new_for_shot(&mut self, machine: &str, agent: &str, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.new_open = true;
+        self.new_machine = machine.to_string();
         self.new_agent = agent.to_string();
         self.new_folder.update(cx, |s, cx| s.set_value(folder.to_string(), window, cx));
     }
@@ -378,7 +394,8 @@ impl ChatView {
         let folder = match folder {
             Some(f) => f,
             None => {
-                let ok = hub.read(cx).folder_rows.as_ref().is_some_and(|(input, _, dir)| input.trim() == typed && *dir);
+                let machine = &self.new_machine;
+                let ok = hub.read(cx).folder_rows.as_ref().is_some_and(|(m, input, _, dir)| m == machine && input.trim() == typed && *dir);
                 if !ok {
                     return;
                 }
@@ -386,8 +403,8 @@ impl ChatView {
             }
         };
         self.new_open = false;
-        let agent = self.new_agent.clone();
-        hub.update(cx, |h, cx| h.start(&agent, &folder, cx));
+        let (machine, agent) = (self.new_machine.clone(), self.new_agent.clone());
+        hub.update(cx, |h, cx| h.start(&machine, &agent, &folder, cx));
         cx.notify();
     }
 
@@ -790,7 +807,7 @@ impl ChatView {
             Some(hub) => {
                 let rows: Vec<(SessionInfo, String, Option<Arc<crate::icons::Folder>>)> = {
                     let h = hub.read(cx);
-                    h.sessions.iter().map(|s| (s.clone(), h.place(&s.cwd), h.folders.get(&s.cwd).cloned().flatten())).collect()
+                    h.sessions.iter().map(|s| (s.clone(), h.place(&s.machine, &s.cwd), h.folder(&s.machine, &s.cwd))).collect()
                 };
                 let n = rows.len();
                 let add = div()
@@ -822,9 +839,39 @@ impl ChatView {
                     cx.notify();
                 })));
                 if !folded {
-                    for (i, (info, place, folder)) in rows.into_iter().enumerate() {
-                        let last = i + 1 == n;
-                        col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(&info, place, folder, last, cx) });
+                    // grouped by machine once the service reaches any: this one first, each with how it is reached
+                    let groups: Vec<(String, Option<(String, u32)>)> = {
+                        let h = hub.read(cx);
+                        let mut g: Vec<(String, Option<(String, u32)>)> = vec![];
+                        if !h.machines.is_empty() {
+                            g.push((String::new(), Some((format!("{} · this machine", h.host), ACCENT))));
+                            for m in &h.machines {
+                                let state = match m.state {
+                                    crate::proto::Link::Up => (format!("{} · {}", m.name, if m.host.is_empty() || m.host == m.name { "reached".to_string() } else { format!("reached ({})", m.host) }), ACCENT),
+                                    crate::proto::Link::Connecting => (format!("{} · connecting…", m.name), WAIT),
+                                    crate::proto::Link::Down => (format!("{} · can't be reached: {} · retrying", m.name, m.why), DANGER),
+                                };
+                                g.push((m.name.clone(), Some(state)));
+                            }
+                        }
+                        // sessions of a machine not listed (one its service reaches itself): under their own name
+                        for (info, ..) in &rows {
+                            if !g.iter().any(|(name, _)| *name == info.machine) {
+                                g.push((info.machine.clone(), (!g.is_empty()).then(|| (info.machine.clone(), FG_DIM))));
+                            }
+                        }
+                        g
+                    };
+                    for (machine, header) in groups {
+                        if let Some((text, dot)) = header {
+                            col = col.child(machine_row(SharedString::from(format!("machine-{machine}")), text, dot));
+                        }
+                        let mine: Vec<_> = rows.iter().filter(|(info, ..)| info.machine == machine).collect();
+                        let k = mine.len();
+                        for (i, (info, place, folder)) in mine.into_iter().enumerate() {
+                            let last = i + 1 == k;
+                            col = col.child(if info.sid == self.sid { self.session_card(last, cx) } else { self.session_row(info, place.clone(), folder.clone(), last, cx) });
+                        }
                     }
                 }
                 col = col.child(divider());
@@ -928,7 +975,7 @@ impl ChatView {
         let topic_of = named.or(first_prompt).unwrap_or_default();
         let folder = self.folder.clone().or_else(|| {
             let hub = self.hub_entity()?;
-            hub.read(cx).folders.get(&self.cwd).cloned().flatten().map(|f| (*f).clone())
+            hub.read(cx).folder(&self.machine, &self.cwd).map(|f| (*f).clone())
         });
         let (model, effort) = self.model();
         let prompts = self.thread.entries.iter().filter(|e| matches!(e, Entry::User(_))).count();
@@ -1278,18 +1325,18 @@ impl ChatView {
         const HISTORY_FEW: usize = 6;
         let (past, errors, pending, folded, all, rows, deleting, several) = {
             let h = hub.read(cx);
-            let open: Vec<String> = h.sessions.iter().filter(|i| !i.acp.is_empty()).map(|i| i.acp.clone()).collect();
             // every agent's but the open ones, newest first whichever agent: (its key, its name, whether it
             // deletes, the session, its place, its folder)
             let mut rows: Vec<PastRow> = vec![];
             for (key, p) in &h.past {
                 let kind = crate::agents::Kind::of(&p.kind);
+                let open: Vec<&str> = h.sessions.iter().filter(|i| !i.acp.is_empty() && i.machine == p.machine).map(|i| i.acp.as_str()).collect();
                 for s in p.list.iter().flatten().filter(|s| !open.iter().any(|acp| kind.same_session(&s.id, acp))) {
-                    rows.push((key.clone(), p.label.clone(), p.caps.delete, s.clone(), h.place(&s.cwd), h.folders.get(&s.cwd).cloned().flatten()));
+                    rows.push((key.clone(), p.label.clone(), p.caps.delete, s.clone(), h.place(&p.machine, &s.cwd), h.folder(&p.machine, &s.cwd)));
                 }
             }
             rows.sort_by_key(|r| std::cmp::Reverse(iso_ms(&r.3.updated).unwrap_or(0)));
-            let errors: Vec<String> = h.past.values().filter(|p| !p.error.is_empty()).map(|p| format!("{}: {}", p.label, p.error)).collect();
+            let errors: Vec<String> = h.past.values().filter(|p| !p.error.is_empty()).map(|p| format!("{} on {}: {}", p.label, h.machine_name(&p.machine), p.error)).collect();
             let listed = h.past.values().any(|p| p.list.is_some());
             let several = h.past.values().filter(|p| p.list.as_ref().is_some_and(|l| !l.is_empty())).count() > 1;
             (listed, errors, h.past.values().any(|p| p.pending), h.history_folded, h.history_all, rows, h.deleting.clone(), several)
@@ -1523,14 +1570,17 @@ impl ChatView {
     /// outside cancels.
     fn new_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(hub) = self.hub_entity() else { return div().into_any_element() };
-        let (agents, rows, old) = {
+        let machine = self.new_machine.clone();
+        let (agents, rows, old, host, machines) = {
             let h = hub.read(cx);
-            (h.agents.clone(), h.folder_rows.clone(), h.service_version < 5)
+            (h.agents_of(&machine), h.folder_rows.clone(), h.service_version < 5, h.host.clone(), h.machines.clone())
         };
+        let reached = machines.iter().find(|m| m.name == machine).cloned();
         let typed = self.new_folder.read(cx).value().trim().to_string();
-        // rows for what is in the field now
-        let fresh = rows.filter(|(input, _, _)| input.trim() == typed);
-        let can_start = fresh.as_ref().is_some_and(|(_, _, dir)| *dir);
+        // rows for what is in the field now, on the machine picked
+        let fresh = rows.filter(|(m, input, _, _)| *m == machine && input.trim() == typed).map(|(_, input, list, dir)| (input, list, dir));
+        let up = reached.as_ref().is_none_or(|m| m.state == crate::proto::Link::Up);
+        let can_start = up && fresh.as_ref().is_some_and(|(_, _, dir)| *dir);
         let chip = |id: SharedString, label: String, on: bool| {
             div()
                 .id(id)
@@ -1543,11 +1593,32 @@ impl ChatView {
                 .text_size(px(13.))
                 .when(on, |d| d.bg(ca(ACCENT, 0.12)).border_color(ca(ACCENT, 0.6)).text_color(c(ACCENT)))
                 .when(!on, |d| d.bg(c(BG_INPUT)).border_color(c(BORDER_INPUT)).text_color(c(FG)).cursor_pointer().hover(|s| s.bg(c(SEL_OFF))))
-                .child(label)
+                .when(!label.is_empty(), |d| d.child(label))
         };
+        // the machines, once the service reaches any: this one first
+        let mut hosts = h_flex().gap(px(6.)).flex_wrap();
+        for (name, label, state) in std::iter::once((String::new(), host.clone(), crate::proto::Link::Up)).chain(machines.iter().map(|m| (m.name.clone(), m.name.clone(), m.state))) {
+            let on = name == machine;
+            let dot = match state {
+                crate::proto::Link::Up => ACCENT,
+                crate::proto::Link::Connecting => WAIT,
+                crate::proto::Link::Down => DANGER,
+            };
+            let chip = chip(SharedString::from(format!("new-machine-{name}")), String::new(), on)
+                .gap(px(7.))
+                .child(div().size(px(7.)).rounded_full().bg(c(dot)))
+                .child(label);
+            hosts = hosts.child(chip.on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                // the home there: a path of this machine names nothing there
+                let (agent, folder) = (this.new_agent.clone(), if name == this.new_machine { this.new_folder.read(cx).value().to_string() } else { "~/".to_string() });
+                this.pick_machine(name.clone(), &agent, &folder, window, cx);
+            })));
+        }
         let mut chips = h_flex().gap(px(6.)).flex_wrap();
-        if agents.is_empty() {
+        if agents.is_empty() && machine.is_empty() {
             chips = chips.child(chip("new-agent-only".into(), self.label.clone(), true));
+        } else if agents.is_empty() {
+            chips = chips.child(div().text_size(px(12.5)).text_color(c(FG_DIM)).child(if up { "No agent found there." } else { "Its agents show once it is reached." }));
         }
         for d in agents {
             let on = d.id == self.new_agent;
@@ -1584,8 +1655,9 @@ impl ChatView {
                             s.set_value(inside.clone(), window, cx);
                             s.focus(window, cx);
                         });
+                        let machine = this.new_machine.clone();
                         if let Some(h) = this.hub_entity() {
-                            h.update(cx, |h, cx| h.ask_folders(&inside, cx));
+                            h.update(cx, |h, cx| h.ask_folders(&machine, &inside, cx));
                         }
                         cx.notify();
                     })),
@@ -1595,8 +1667,11 @@ impl ChatView {
         let mut notes = v_flex().gap(px(4.));
         if old {
             notes = notes.child(note("The agent service here is an older build: it starts the window's agent only, and lists no folders.".into(), WAIT));
+        } else if let Some(m) = reached.as_ref().filter(|m| m.state != crate::proto::Link::Up) {
+            let why = if m.why.is_empty() { "connecting".to_string() } else { m.why.clone() };
+            notes = notes.child(note(format!("{} can't be reached now ({why}).", m.name), WAIT));
         } else if !typed.is_empty() && fresh.as_ref().is_some_and(|(_, _, dir)| !dir) {
-            notes = notes.child(note(format!("No folder {typed} where the agent runs."), WAIT));
+            notes = notes.child(note(format!("No folder {typed} on {}.", if machine.is_empty() { &host } else { &machine }), WAIT));
         }
         let cancel = div()
             .id("new-cancel")
@@ -1659,6 +1734,7 @@ impl ChatView {
                     .border_color(c(BORDER_INPUT))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(div().text_size(px(15.)).text_color(c(FG_STRONG)).child("New session"))
+                    .when(!machines.is_empty(), |d| d.child(v_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Machine")).child(hosts)))
                     .child(v_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Agent")).child(chips))
                     .child(
                         v_flex()
@@ -2186,6 +2262,19 @@ fn drag_window(e: &gpui::MouseDownEvent, window: &mut Window, _: &mut App) {
 }
 
 /// A section header as claude-sessions draws one: caret, 11.5 px capitals, an optional badge on the right.
+/// A machine's line in the tree's SESSIONS: a dot for how it is reached, its name and state.
+fn machine_row(id: SharedString, text: String, dot: u32) -> AnyElement {
+    h_flex()
+        .id(id)
+        .h(px(24.))
+        .pl(px(24.))
+        .pr(px(14.))
+        .gap(px(8.))
+        .child(div().flex_none().size(px(7.)).rounded_full().bg(c(dot)))
+        .child(div().min_w_0().truncate().text_size(px(11.5)).text_color(c(FG_DIM)).child(text))
+        .into_any_element()
+}
+
 fn section_header(id: &'static str, label: String, badge: Option<(String, u32)>, folded: Option<bool>) -> Stateful<Div> {
     h_flex()
         .id(id)

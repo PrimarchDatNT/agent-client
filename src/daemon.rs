@@ -18,6 +18,8 @@
 //! - The logs are on disk and folded (`log.rs`): a service that ends (killed, the machine restarted) has its
 //!   sessions again when it starts, closed, with their history; continuing one opens the agent's session again
 //!   (`session/load`). It leaves after a minute with no running session and no window.
+//! - It reaches the services of other machines (`machines.rs`) and passes their sessions on as `MACHINE/sid`,
+//!   mirrored here; what a window says of one goes there.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -151,37 +153,62 @@ pub fn attach() -> i32 {
 
 // ---------------------------------------------------------------------------------------------- the service
 
-struct Session {
-    info: SessionInfo,
-    /// every event, as the `FromService::Event` line windows get: folded, and on disk (`log.rs`)
-    log: Log,
+pub(crate) struct Session {
+    pub info: SessionInfo,
+    /// every event, as the `FromService::Event` line windows get: folded, and on disk (`log.rs`); a mirror's in
+    /// memory
+    pub log: Log,
     commands: Option<async_channel::Sender<acp::Command>>,
     /// the connections attached to it
-    watchers: HashSet<u64>,
+    pub watchers: HashSet<u64>,
     /// permission requests not answered yet
     pending: HashSet<u64>,
+    /// a session of another machine's service, mirrored here (`machines.rs`)
+    pub remote: Option<Remote>,
+}
+
+/// Where a mirrored session is, and how far its mirror goes.
+pub(crate) struct Remote {
+    /// the machine (`machines::Link`) and the session's sid there
+    pub machine: String,
+    pub sid: String,
+    /// attached there (a window attached to it since this service started): attached again when the link
+    /// comes back
+    pub attached: bool,
+    /// the last seq mirrored
+    pub last: u64,
+}
+
+impl Session {
+    pub fn mirror(info: SessionInfo, remote: Remote) -> Session {
+        Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: Some(remote) }
+    }
 }
 
 /// A connection: its outgoing lines, and the version its Hello said (0 before it).
-struct Client {
-    tx: mpsc::Sender<Arc<str>>,
-    version: u32,
+pub(crate) struct Client {
+    pub tx: mpsc::Sender<Arc<str>>,
+    pub version: u32,
 }
 
 #[derive(Default)]
-struct Inner {
-    sessions: BTreeMap<String, Session>,
-    clients: HashMap<u64, Client>,
+pub(crate) struct Inner {
+    pub sessions: BTreeMap<String, Session>,
+    pub clients: HashMap<u64, Client>,
     next_client: u64,
     next_session: u64,
     empty_since: Option<Instant>,
+    /// the other machines it reaches, by name
+    pub machines: BTreeMap<String, crate::machines::Link>,
+    /// this machine's name (`machines::own_name`)
+    pub name: String,
 }
 
 #[derive(Clone, Default)]
-struct Service(Arc<Mutex<Inner>>);
+pub(crate) struct Service(Arc<Mutex<Inner>>);
 
 impl Service {
-    fn lock(&self) -> MutexGuard<'_, Inner> {
+    pub fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -203,14 +230,14 @@ impl Inner {
         line(&FromService::Sessions { list: self.sessions.values().map(|s| s.info.clone()).collect() })
     }
 
-    fn broadcast_list(&self) {
+    pub fn broadcast_list(&self) {
         let l = self.list();
         for c in self.clients.values() {
             let _ = c.tx.send(l.clone());
         }
     }
 
-    fn send(&self, client: u64, msg: &FromService) {
+    pub fn send(&self, client: u64, msg: &FromService) {
         if let Some(c) = self.clients.get(&client) {
             let _ = c.tx.send(line(msg));
         }
@@ -322,7 +349,18 @@ pub fn run() -> i32 {
     let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
     log(&format!("started, pid {}, socket {}", std::process::id(), path.display()));
     let service = Service::default();
-    service.lock().empty_since = Some(Instant::now());
+    {
+        let mut g = service.lock();
+        g.empty_since = Some(Instant::now());
+        g.name = crate::machines::own_name();
+        let (machines, error) = crate::machines::configured();
+        if !error.is_empty() {
+            log(&error);
+        }
+        for (name, command) in machines {
+            crate::machines::ensure(&service, &mut g, &name, command);
+        }
+    }
     let sessions = sessions_dir();
     // the user's conversations: theirs only
     let _ = fs::create_dir_all(&sessions).and_then(|_| fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)));
@@ -339,7 +377,7 @@ pub fn run() -> i32 {
     0
 }
 
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     eprintln!("{} agentd: {msg}", now_ms() / 1000);
 }
 
@@ -354,7 +392,7 @@ fn restore(service: &Service, dir: &Path) {
             (info.kind, info.label, info.caps) = (kind.name().into(), kind.label().into(), Some(kind.caps()));
         }
         let (sid, alive) = (info.sid.clone(), info.status != Status::Closed);
-        g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new() });
+        g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None });
         if alive {
             g.record(&sid, Event::Closed("the agent service stopped".into()));
         }
@@ -438,14 +476,21 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             if !error.is_empty() {
                 log(&error);
             }
-            g.send(client, &FromService::Hello { version: VERSION, pid: std::process::id(), agents });
+            let (name, machines) = (g.name.clone(), crate::machines::infos(&g));
+            g.send(client, &FromService::Hello { version: VERSION, pid: std::process::id(), agents, name, machines });
             let l = g.list();
             if let Some(c) = g.clients.get_mut(&client) {
                 c.version = version;
                 let _ = c.tx.send(l);
             }
         }
-        ToService::New { agent, cwd, load, title, id } => {
+        ToService::New { agent, cwd, load, title, id, machine } if !machine.is_empty() && machine != g.name => {
+            let msg = ToService::New { agent, cwd, load, title, id, machine: String::new() };
+            if let Err(msg) = crate::machines::open(&mut g, client, &machine, msg) {
+                g.send(client, &FromService::Err { msg });
+            }
+        }
+        ToService::New { agent, cwd, load, title, id, .. } => {
             g.next_session += 1;
             let created = now_ms();
             let sid = format!("{created:x}-{}", g.next_session);
@@ -471,7 +516,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 ..Default::default()
             };
             let log = Log::create(sessions_dir().join(&sid), &info);
-            g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
+            g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new(), remote: None });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
             let (service, agent) = (service.clone(), def.command);
@@ -494,6 +539,11 @@ fn handle(service: &Service, client: u64, msg: ToService) {
         }
         ToService::Attach { sid, from } => {
             let Some((tx, version)) = g.clients.get(&client).map(|c| (c.tx.clone(), c.version)) else { return };
+            // a mirror this service hasn't attached there yet (it restarted) can't continue the window's view
+            if !crate::machines::attach(&mut g, &sid, from) {
+                let _ = tx.send(line(&FromService::Reset { sid }));
+                return;
+            }
             let Some(s) = g.sessions.get_mut(&sid) else {
                 g.send(client, &FromService::Err { msg: format!("no session {sid}") });
                 return;
@@ -511,6 +561,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 }
             }
         }
+        ToService::Traffic { sid } if is_mirror(&g, &sid) => crate::machines::traffic(&mut g, client, &sid),
         ToService::Traffic { sid } => {
             let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
             let Some((path, len, upto)) = g.sessions.get(&sid).and_then(|s| s.log.traffic()) else {
@@ -536,6 +587,16 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 s.watchers.remove(&client);
             }
         }
+        // what a window says of a mirrored session goes to its machine
+        ToService::Prompt { sid, text } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Prompt { sid, text }),
+        ToService::Cancel { sid } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Cancel { sid }),
+        ToService::Permission { sid, id, option, label } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Permission { sid, id, option, label }),
+        ToService::Past { sid } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Past { sid }),
+        ToService::SetConfig { sid, id, value } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::SetConfig { sid, id, value }),
+        ToService::AgentSettings { sid, set } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::AgentSettings { sid, set }),
+        ToService::DeletePast { sid, id } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::DeletePast { sid, id }),
+        // it goes from here when it goes from that machine's list
+        ToService::Close { sid } if is_mirror(&g, &sid) => there(&g, client, &sid, |sid| ToService::Close { sid }),
         ToService::Prompt { sid, text } => {
             let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) else { return };
             g.record(&sid, Event::Prompt(text.clone()));
@@ -596,15 +657,26 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 _ => g.record(&sid, Event::Deleted { id, error: "this agent can't delete its sessions from here".into() }),
             }
         }
-        ToService::Folders { input, recent } => {
+        ToService::Folders { input, recent, machine } if !machine.is_empty() && machine != g.name => crate::machines::folders(&mut g, client, &machine, input, recent),
+        ToService::Folders { input, recent, .. } => {
             let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
             let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
             // off the lock: it reads folders
             std::thread::spawn(move || {
                 let (list, dir) = (crate::folders::suggestions(&input, &recent, &home), crate::folders::is_dir(&input, &home));
-                let _ = tx.send(line(&FromService::Folders { input, list, dir }));
+                let _ = tx.send(line(&FromService::Folders { input, list, dir, machine: String::new() }));
             });
         }
+        ToService::Listing { machine, dir } if !machine.is_empty() && machine != g.name => crate::machines::listing(&mut g, client, &machine, dir),
+        ToService::Listing { machine, dir } => {
+            let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
+            // off the lock: it reads folders
+            std::thread::spawn(move || {
+                let folder = crate::icons::Folder::list(&[], &dir);
+                let _ = tx.send(line(&FromService::Listing { machine, dir, folder }));
+            });
+        }
+        ToService::Machine { name, command } => crate::machines::ensure(service, &mut g, &name, command),
         ToService::Close { sid } => {
             // dropping the commands ends the connection, and the ACP crate kills the agent; its log goes
             if let Some(mut s) = g.sessions.remove(&sid) {
@@ -613,6 +685,18 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 g.broadcast_list();
             }
         }
+    }
+}
+
+/// A session another machine's service holds, mirrored here.
+fn is_mirror(g: &Inner, sid: &str) -> bool {
+    g.sessions.get(sid).is_some_and(|s| s.remote.is_some())
+}
+
+/// A message of a window about a mirrored session, sent to its machine; the window is told when it can't be.
+fn there(g: &Inner, client: u64, sid: &str, msg: impl FnOnce(String) -> ToService) {
+    if let Err(msg) = crate::machines::forward(g, sid, msg) {
+        g.send(client, &FromService::Err { msg });
     }
 }
 
@@ -653,7 +737,7 @@ mod tests {
 
     fn session(inner: &mut Inner, sid: &str) {
         let info = SessionInfo { sid: sid.into(), kind: "claude".into(), caps: Some(Kind::Claude.caps()), ..Default::default() };
-        inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new() });
+        inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None });
     }
 
     #[test]

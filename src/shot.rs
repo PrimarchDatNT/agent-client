@@ -5,7 +5,8 @@
 //! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window, SHOT_SESSIONS the
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
 //! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds; its
-//! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp.
+//! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp,
+//! on the machine SHOT_HOST when set. SHOT_MACHINES (with SHOT_SESSIONS) has the service reach two machines.
 //! SHOT_HISTORY puts three made-up past sessions of two agents in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's
 //! trash asks to delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_NEW=FOLDER opens the new-session dialog
 //! (with SHOT_SESSIONS) with FOLDER typed: one ending in `/` lists completions, one with "nope" names no folder. SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
@@ -39,12 +40,13 @@ pub fn run(out: &Path, replay: Option<&Path>) {
                 return cx.new(|cx| Root::new(view, window, cx));
             }
             if std::env::var_os("SHOT_LIVE").is_some() {
-                let home = std::env::var("HOME").unwrap_or_default();
+                let host = std::env::var("SHOT_HOST").unwrap_or_default();
+                let cwd = if host.is_empty() { std::env::var("HOME").unwrap_or_default() } else { "~".into() };
                 let agent: Vec<String> = match std::env::var("SHOT_AGENT") {
                     Ok(a) if !a.trim().is_empty() => a.split_whitespace().map(String::from).collect(),
                     _ => vec!["hermes-acp".into()],
                 };
-                let hub = cx.new(|cx| crate::hub::Hub::new(crate::hub::Target::Local, agent.clone(), agent, home, "local".into(), cx));
+                let hub = cx.new(|cx| crate::hub::Hub::new(agent, host, vec![], cwd, cx));
                 return cx.new(|cx| Root::new(hub, window, cx));
             }
             if std::env::var_os("SHOT_SESSIONS").is_some() {
@@ -122,7 +124,8 @@ fn click(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, at: gpui
 }
 
 /// `SHOT_SESSIONS=1`: the hub with three sessions of a service on "hp": the conversation's (selected), a running
-/// one in a Rust project and one waiting for a permission answer in the home folder.
+/// one in a Rust project and one waiting for a permission answer in the home folder. `SHOT_MACHINES=1`: the
+/// service is "mac-mini" and reaches "hp" (the first two sessions) and "desk" (down); the third is its own.
 fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window: &mut gpui::Window, cx: &mut gpui::App) -> gpui::Entity<Root> {
     use crate::proto::{SessionInfo, Status};
     let now = crate::proto::now_ms();
@@ -138,12 +141,19 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
         last: now - mins * 30_000,
         ..Default::default()
     };
-    let sessions = vec![
+    let mut sessions = vec![
         info("a", "/home/datnt/Projects/btfix", "Fix bluetooth pairing on resume", Status::Running, 40),
         info("b", "/home/datnt/gp-creative", "", Status::Ready, 20),
         info("c", "/home/datnt", "Weekly push plan", Status::Waiting, 5),
     ];
-    let folder = |cwd: &str, names: &[&str]| (cwd.to_string(), crate::icons::Folder::flat(cwd, "/home/datnt", names));
+    let machines = std::env::var_os("SHOT_MACHINES").is_some();
+    if machines {
+        for s in &mut sessions[..2] {
+            (s.sid, s.machine) = (format!("hp/{}", s.sid), "hp".into());
+        }
+    }
+    let on = |cwd: &str| if machines && cwd != "/home/datnt" { "hp".to_string() } else { String::new() };
+    let folder = |cwd: &str, names: &[&str]| (on(cwd), cwd.to_string(), crate::icons::Folder::flat(cwd, "/home/datnt", names));
     let folders = vec![
         folder("/home/datnt/Projects/btfix", &["Cargo.toml", "src", ".git"]),
         folder("/home/datnt/gp-creative", &["pyproject.toml", ".git", "gpc.py"]),
@@ -157,9 +167,16 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
             v.expand_for_shot();
             v
         });
-        let mut hub = crate::hub::Hub::offline("hp", sessions, folders, "b", view.clone());
+        let selected_sid = if machines { "hp/b" } else { "b" };
+        let mut hub = crate::hub::Hub::offline(if machines { "mac-mini" } else { "hp" }, sessions, folders, selected_sid, view.clone());
         let def = |id: &str, label: &str, cmd: &str| crate::proto::AgentDef { id: id.into(), label: label.into(), kind: id.into(), command: vec![cmd.into()] };
         hub.agents = vec![def("hermes", "Hermes", "/home/datnt/.local/bin/hermes-acp"), def("claude", "Claude Code", "/usr/bin/claude-agent-acp"), def("openclaw", "OpenClaw", "/home/datnt/.local/bin/openclaw")];
+        if machines {
+            use crate::proto::{Link, MachineInfo};
+            let hp = MachineInfo { name: "hp".into(), state: Link::Up, host: "hp".into(), version: crate::proto::VERSION, agents: vec![hub.agents[0].clone(), hub.agents[2].clone()], ..Default::default() };
+            let desk = MachineInfo { name: "desk".into(), state: Link::Down, why: "connect to host desk port 22: No route to host".into(), ..Default::default() };
+            hub.machines = vec![hp, desk];
+        }
         if std::env::var_os("SHOT_HISTORY").is_some() {
             // made-up past sessions of two agents (nothing is deleted: the offline hub reaches no agent)
             let past = |id: &str, cwd: &str, title: &str, updated: &str| crate::acp::PastSession { id: id.into(), cwd: cwd.into(), title: title.into(), updated: updated.into() };
@@ -178,8 +195,9 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
             } else {
                 vec![row("~/gp-creative", true), row("~/Projects/btfix", true), row("~/Projects", false)]
             };
-            hub.folder_rows = Some((folder.clone(), rows, !folder.contains("nope")));
-            view.update(cx, |v, cx| v.show_new_for_shot("claude", &folder, window, cx));
+            let (machine, agent) = if machines { ("hp", "openclaw") } else { ("", "claude") };
+            hub.folder_rows = Some((machine.into(), folder.clone(), rows, !folder.contains("nope")));
+            view.update(cx, |v, cx| v.show_new_for_shot(machine, agent, &folder, window, cx));
         }
         hub
     });

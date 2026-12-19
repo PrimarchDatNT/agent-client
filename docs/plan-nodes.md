@@ -1,6 +1,6 @@
 # Plan: many agents, many machines, one interface
 
-Status: phase 0 built 2026-12-19 (see its section); phases 1–3 not started. Written 2026-12-14 with the user.
+Status: phases 0, 1 and 2 built 2026-12-19 (see their sections); phase 3 not started. Written 2026-12-14 with the user.
 "Open" items are still the user's to decide.
 
 ## The idea
@@ -54,10 +54,8 @@ Already there:
 - restart in place on a new build.
 
 Missing:
-- **One window is one target** (`hub.rs:25` `Target`). A remote folder is listed over an ssh of its own
-  (`hub.rs:330` `list_folder`).
+- ~~One window is one target~~, ~~no machine in the protocol~~: phase 2 (`src/machines.rs`).
 - ~~Hermes code sits in the node~~: moved to `src/agents/hermes.rs` in phase 1.
-- **No machine in the protocol:** a sid is unique within one node only.
 
 ## Phases
 
@@ -165,7 +163,43 @@ The plan as written:
   denied; cancel mid-turn; window closed mid-turn and opened again (catch-up); opening from History; closing the
   session. No Hermes-specific code is left outside the Hermes driver.
 
-### 2. Nodes
+### 2. Nodes (built 2026-12-19)
+
+What was built, and how it differs from the plan below:
+- `src/machines.rs`: a node reaches other machines' nodes and passes their sessions on, each `sid` written
+  `MACHINE/sid` (a machine's own machines nest: `hp/desk/sid`), `SessionInfo::machine` its machine. The machines:
+  `machines.toml` beside `agents.toml` (`[[machine]] name`, `command`, `ssh -T NAME` by default), and any a window
+  names (`ToService::Machine`). A link runs `PREFIX agent-client attach` (ssh: `"$HOME/.local/bin/agent-client"`
+  there, or `AGENT_CLIENT_REMOTE`; any other prefix: this binary), is made again every 2 s and shows down until it
+  is up again (`FromService::Machines`: up, connecting, down with why).
+- A session there is **mirrored** in the node, in memory: attached there the first time a window attaches to it,
+  then kept attached, from its last seq after the link comes back. The mirror keeps that node's seqs
+  (`Log::mirror`: the gaps of its folded part go to the mirror's folded part), so a window's view, the traffic
+  panel's lines (asked of that node) and a Reset there all line up. That node resetting the mirror (it folded past
+  where the link dropped) resets the windows on it, which attach again from 1. A node that restarted tells a window
+  coming back from further than 1 to start again too.
+- Protocol v6: `Hello` says the node's name (the host name, `AGENT_CLIENT_NAME`) and its machines; `New`, `Folders`
+  take a machine; `Listing` (a session folder and the ones above it, for its icon) is asked of the node, which asks
+  the machine's node: the window holds no ssh at all now. What a window says of a mirrored session goes there; the
+  answers that aren't events (`Opened`, `Folders`, `Listing`, traffic) come back to the window that asked.
+- Window: one connection, to the local node. The tree groups SESSIONS by machine once there are any (this machine
+  first, each with a dot: reached, connecting, can't be reached and why); `+` picks the machine, then one of its
+  agents, then a folder there. One app per local node (the D-Bus name per target went). `--host HOST` names the
+  machine of new sessions; `-- ssh [opts] HOST CMD` still works and reads as `--host HOST -- CMD` with that prefix.
+  With `--host` and no `--cwd`, the first session opens in the home there.
+- Checked with `scripts/nodes-check.py`:
+  - two nodes on the Mac, a turn of 4,000 words 20 ms apart, the link cut 5 s in and kept cut for 60 s: the child's
+    session ran on (its own list: Running, last event 0.0 s before), the link came back 0.4 s after it was allowed,
+    the child had folded meanwhile so the window was reset once, then had the turn's text complete with no event
+    twice and none out of order;
+  - the Mac's node to the HP's over the tailnet (ssh), the ssh link killed mid-turn: up again in 2.4 s, the text
+    complete, nothing twice, no reset;
+  - a live window (`--shot` with `SHOT_LIVE`, `SHOT_HOST=hp`) on a fresh node: it reached the HP, opened the
+    session there and showed it under "hp · reached", its folder listed through the nodes (`hp · ~`).
+- Not done: a machine's own machines aren't listed in the window (their sessions show, under `hp/desk`); a node
+  older than v6 there answers no `Listing` (no icon); a machine is added, not removed, while a node runs.
+
+The plan as written:
 
 - Protocol: the machine on `SessionInfo` and on event lines (or sids written `node/sid`); `Hello` says the
   node's name.

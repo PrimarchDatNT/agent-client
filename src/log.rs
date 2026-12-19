@@ -136,6 +136,19 @@ impl Log {
         self.tail.push(line);
     }
 
+    /// Logs a line another service logged as `seq`, for a session it passes on (`machines.rs`): the seqs are
+    /// its, with the gaps of its folded part. The lines before a gap were folded there: they join the folded part
+    /// as they are, so the tail stays without a gap.
+    pub fn mirror(&mut self, seq: u64, line: Arc<str>) {
+        if seq != self.next && !self.tail.is_empty() {
+            let first = self.next - self.tail.len() as u64;
+            self.folded.extend(self.tail.drain(..).enumerate().map(|(i, l)| (first + i as u64, l)));
+            self.upto = self.next - 1;
+        }
+        self.next = seq;
+        self.push(line);
+    }
+
     /// Folds the tail (see the module's doc): written out first, then kept.
     pub fn fold(&mut self) {
         let f = fold_lines(&self.tail);
@@ -581,6 +594,31 @@ mod tests {
         fs::write(&p, format!("one\n{long}\n")).unwrap();
         assert_eq!(last_line(&p).unwrap(), Some(long));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_mirror_keeps_the_seqs_of_the_log_it_mirrors() {
+        // what another service replays from 1: its folded lines (seqs with gaps: a joined message has its last
+        // piece's), then its tail
+        let mut there = Log::memory();
+        log_of(turn(), &mut there);
+        there.fold();
+        log_of(vec![Event::Prompt("again".into()), chunk("agent_message_chunk", "one "), chunk("agent_message_chunk", "two")], &mut there);
+        let Replay::Lines(lines) = there.replay(1, true) else { panic!("a replay from 1") };
+        let mut mirror = Log::memory();
+        for l in &lines {
+            mirror.mirror(seq_of(l).unwrap(), l.clone());
+        }
+        assert_eq!(mirror.next_seq(), there.next_seq());
+        assert_eq!(mirror.replay(1, true), Replay::Lines(lines.clone()));
+        // from inside its folded part: start again, as from there; from its tail: the same lines
+        assert_eq!(mirror.replay(2, true), Replay::Reset);
+        let from = there.next_seq() - 2;
+        assert_eq!(mirror.replay(from, true), there.replay(from, true));
+        // it folds as the log there does: the same lines for a window from 1
+        mirror.fold();
+        there.fold();
+        assert_eq!(mirror.replay(1, true), there.replay(1, true));
     }
 
     #[test]

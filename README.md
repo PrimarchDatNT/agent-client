@@ -63,10 +63,10 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
 - The window starts the service when none runs. One per user, with a lock. The socket and its log, `agentd.log`,
   are in `$XDG_RUNTIME_DIR/agent-client` (Linux) or `~/Library/Caches/agent-client` (macOS), or in
   `AGENT_CLIENT_DIR`. With no running session and no window left it leaves after a minute.
-- For an agent behind ssh (`-- ssh -T myhost hermes-acp`), the service runs on that host. The window reaches it
+- A session on another machine (`--host myhost`) runs in that machine's service, which the service here reaches
   with `ssh -T myhost agent-client attach` (`~/.local/bin/agent-client` there, or the path in
-  `AGENT_CLIENT_REMOTE`). So a session goes on while the laptop sleeps or the network drops. The window connects
-  again every 2 s and catches up from the last event it has.
+  `AGENT_CLIENT_REMOTE`) and mirrors (see Machines). So a session goes on while the laptop sleeps or the network
+  drops. The window connects again every 2 s and catches up from the last event it has.
 - "Close session" ends a session and its agent process. A running turn asks for a second click first.
 - The prompt box's bottom row, as Zed's composer has it (each opens a menu above it; Esc or a click elsewhere
   closes it):
@@ -165,34 +165,56 @@ config asks (`tools.exec.mode`). OpenClaw's past sessions come back as text, wit
 A Claude Code started from inside a Claude Code session would run as that session's child: agent-client drops
 the parent's environment markers (`CLAUDECODE`, `CLAUDE_CODE_*`…) when it starts.
 
+## Machines
+
+The service on this machine also reaches the services of other machines, over ssh, and shows their sessions as
+its own: the window talks only to the service here. Those machines need agent-client in `~/.local/bin` (its
+service starts when the link asks for it). The machines it reaches: `machines.toml` in the same folder as
+`agents.toml`, and the one a window names with `--host`:
+
+```toml
+[[machine]]
+name = "hp"                                    # reached with `ssh -T hp`
+
+[[machine]]
+name = "box"
+command = ["ssh", "-p", "2222", "me@box"]      # the prefix that reaches it
+```
+
+A session there runs there: the link can drop, the laptop can sleep, and the turn goes on. The link is made again
+every 2 s; the session then catches up from where it was, nothing twice. The tree lists the sessions by machine,
+each with how it is reached, and `+` picks the machine first, then one of its agents and a folder there.
+
 ## Run
 
 ```sh
-agent-client [--cwd DIR] [--agent ID] [-- AGENT COMMAND...]
+agent-client [--host HOST] [--agent ID] [--cwd DIR] [-- AGENT COMMAND...]
 ```
 
-New sessions run the agent the service lists as ID (`hermes`, `claude`, `openclaw`), else AGENT COMMAND, else
-the service's first agent (Hermes where it has it). To run the agents on another machine, put ssh in front.
-That machine needs agent-client too, for its service:
+New sessions run on HOST (default: this machine), with the agent its service lists as ID (`hermes`, `claude`,
+`openclaw`), else AGENT COMMAND, else that service's first agent. On HOST the first session opens in the home
+there unless `--cwd` says where. The form of earlier versions still works, and reads as `--host myhost --
+hermes-acp` reached with that ssh prefix:
 
 ```sh
 agent-client --cwd /srv/project -- ssh -T myhost hermes-acp
 ```
 
-The window opens the service's most recent session, or one in DIR when there is none. `+` opens another, of
-any of the service's agents.
+The window opens the most recent session of its machine, or one in DIR when none runs there. `+` opens another,
+on any machine, of any of its agents.
 
 Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 
 | Option | What it does |
 | --- | --- |
+| `--host HOST` | new sessions run on HOST, which the service reaches over ssh (see Machines) |
 | `--cwd DIR` | the first session's working directory, on the agent's machine |
 | `--agent ID` | new sessions run this agent of the service's (`hermes`, `claude`, `openclaw`, or an id from `agents.toml`) |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog; `SHOT_MACHINES=1` sessions on two machines; `SHOT_HOST=HOST` the machine of `SHOT_LIVE`'s sessions) |
 | `daemon` | the agent service (the window starts it) |
-| `attach` | stdin and stdout joined to this machine's service, starting it if needed (what the window runs over ssh) |
+| `attach` | stdin and stdout joined to this machine's service, starting it if needed (what another machine's service runs over ssh) |
 
 ## The model API trace (Hermes)
 
@@ -259,6 +281,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/daemon.rs` | the agent service: sessions, `attach` |
 | `src/agents/` | the agents it runs: found or in `agents.toml`, what each has; a driver per kind (`hermes.rs`, `claude.rs`, `openclaw.rs`) |
 | `src/folders.rs` | folder suggestions for `+`, run where the agents are |
+| `src/machines.rs` | the other machines' services: the links, their sessions mirrored here |
 | `src/log.rs` | a session's log: on disk, folded at the end of each turn |
 | `src/proto.rs` | what the window and the service say to each other |
 | `src/hub.rs` | the window's connection to the service, its session list |
@@ -275,6 +298,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/install-macos.sh` | Agent Client.app, on macOS |
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 | `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
+| `scripts/nodes-check.py` | a session on another service: the link cut mid-turn (a minute, two services here; or ssh to a real machine), then every event once, in order |
 | `scripts/agents-check.py` | each agent checked through a service of its own: prompt, permission allowed and denied, cancel, catch-up, History, close, deleting the test session |
 | `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces, the window opening it, a restart |
 
