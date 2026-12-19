@@ -1,6 +1,7 @@
 # Plan: many agents, many machines, one interface
 
-Status: plan, nothing built. Written 2026-12-14 with the user. "Open" items are still the user's to decide.
+Status: phase 0 built 2026-12-19 (see its section); phases 1–3 not started. Written 2026-12-14 with the user.
+"Open" items are still the user's to decide.
 
 ## The idea
 
@@ -48,7 +49,7 @@ window ──socket──► node ──ssh -T hp agent-client attach──► n
 
 Already there:
 - a node per machine that holds the sessions (`src/daemon.rs`);
-- the numbered event log, attach and catch-up (`src/proto.rs`);
+- the numbered event log, attach and catch-up (`src/proto.rs`), on disk and folded (`src/log.rs`, phase 0);
 - a remote node over `ssh … agent-client attach` (`hub.rs:475` `open`, `daemon.rs:101` `attach`);
 - restart in place on a new build.
 
@@ -57,16 +58,37 @@ Missing:
   (`hub.rs:330` `list_folder`).
 - **Hermes code sits in the node:** its settings through `hermes config` (`daemon.rs:482` `agent_settings`, `:500`
   `hermes_cli`), the API trace follower (`api.rs:447` `follow`, which tails Hermes's `events.jsonl`).
-- **The log is in memory, unbounded:** `Session.log: Vec<Arc<str>>` (`daemon.rs:133`), each event as the line
-  windows get. Measured 2026-12-11: 174 MB and 517,988 events in one node; opening a window replays all of it,
-  ~15 s of CPU. It goes when the node exits.
 - **No machine in the protocol:** a sid is unique within one node only.
 
 ## Phases
 
-### 0. The log
+### 0. The log (built 2026-12-19)
 
 First, because a parent node replays each child's log: with several machines the cost multiplies.
+
+What was built, and how it differs from the plan below:
+- Measured (the user's Mac node, one Hermes session of 6,820 events): `Trace` 59% of the bytes, message and
+  thought chunks 29%, `Api` 10%. Each streamed chunk is two events: its `Update` and its raw `session/update` line.
+- `src/log.rs`: per session a folder (0700) with `info.json`, `log.jsonl` (folded), `trace.jsonl` (every traffic
+  line), `tail.jsonl` (the lines since the last fold). Memory holds the folded lines and the tail: the folded
+  part is the text itself, not the stream.
+- The fold runs at a turn's end, a session's end, and every 2,000 lines mid-turn. The folded events are ordinary
+  `Event` lines with their own seqs (a joined message has its last piece's), not a `Snapshot` message: a window
+  applies them as it applies any event. So an older window gets the folded log too; it only lacks the raw
+  traffic of finished turns. A window that reconnects from inside the folded part gets `Reset` (v4) and attaches
+  again from 1.
+- The traffic panel asks for the raw lines when it opens (`Traffic`, answered from `trace.jsonl`).
+- The window applies up to 512 messages per update and draws between batches. The trajectory is projected
+  once per frame, not after each `Api` event, which was quadratic in a replay.
+- A restarted node lists its sessions closed ("the agent service stopped"); Continue opens the agent's session
+  again (`session/load`) and takes the closed one's place. Sessions untouched for 14 days are deleted at start.
+- Measured with `scripts/bench-log.py` on the M4 (one turn of 250,000 chunks from `scripts/fake-agent.py`):
+  attach 502,009 lines / 125 MB → 2,257 lines / 3.8 MB; a window opening it 6.4 s (2.2 s CPU) → 0.86 s (0.26 s
+  CPU); node heap after the turn 153 MB → 4.6 MB (RSS stays near its peak: the allocator keeps it); after a
+  restart, 20 MB with the session back. A real Hermes turn gave the same chat, API trace and settings live and
+  folded.
+
+The plan as written:
 
 - Measure first: the events by kind (`Update` by its update kind, `Trace`, `Api`). Hypothesis: most are
   streaming chunks and raw `Trace` lines. An extra attach to the running node only reads.

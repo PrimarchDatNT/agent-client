@@ -60,7 +60,7 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
   included, with everything that happened meanwhile. Several windows can follow the same session.
 - The window starts the service when none runs. One per user, with a lock. The socket and its log, `agentd.log`,
   are in `$XDG_RUNTIME_DIR/agent-client` (Linux) or `~/Library/Caches/agent-client` (macOS), or in
-  `AGENT_CLIENT_DIR`. With no session and no window left it leaves after a minute.
+  `AGENT_CLIENT_DIR`. With no running session and no window left it leaves after a minute.
 - For an agent behind ssh (`-- ssh -T myhost hermes-acp`), the service runs on that host. The window reaches it
   with `ssh -T myhost agent-client attach` (`~/.local/bin/agent-client` there, or the path in
   `AGENT_CLIENT_REMOTE`). So a session goes on while the laptop sleeps or the network drops. The window connects
@@ -76,8 +76,19 @@ claude-sessions' pills, `+` for a new one), and shows the selected one from its 
     config on the agent's machine (`hermes config set compression.*`, run by the service beside the agent
     command), so it holds for every session there. "Compact now" in that menu sends `/compress`.
   - A service from an older build can't set these. It is replaced when it restarts.
-- The logs are in memory. A service that ends (killed, machine restarted) takes its sessions with it, and Hermes
-  keeps the conversations: History opens them again.
+- The logs are on disk (`src/log.rs`), one folder per session (0700) in `~/.local/state/agent-client/sessions`
+  (Linux, or `$XDG_STATE_HOME`), `~/Library/Application Support/agent-client/sessions` (macOS), or
+  `AGENT_CLIENT_DIR/sessions`. A service that ends (killed, machine restarted) has its sessions again when it
+  starts: closed, with their history. **Continue** under a closed session's chat opens the agent's session again
+  with its history (ACP `session/load`) in a new session that takes its place. "Close session" deletes the
+  folder; one not used for 14 days is deleted when the service starts (Hermes keeps the conversation: History).
+- When a turn ends, its log is folded: the streamed pieces of each message become one message, and the traffic's
+  raw `session/update` lines (a copy of each piece) go to a file of their own. A window opening a long session gets
+  a few thousand lines instead of hundreds of thousands. Measured with `scripts/bench-log.py` (one turn of 250,000
+  streamed pieces, M4): 502,009 lines and 125 MB became 2,257 lines and 3.8 MB; the window opened it in 0.86 s
+  instead of 6.4 s (0.26 s of CPU instead of 2.2 s); the service's heap after the turn went from 153 MB to 4.6 MB.
+  The traffic panel loads those raw lines from disk when it opens ("the earlier ones coming…"); 250,000 pieces
+  are about 80 MB there.
 - Protocol: one JSON object per line (`src/proto.rs`). Messages and fields are only ever added, so a window and a
   service from different builds keep talking.
 
@@ -141,7 +152,7 @@ Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 | `--cwd DIR` | the first session's working directory, on the agent's machine |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions) |
 | `daemon` | the agent service (the window starts it) |
 | `attach` | stdin and stdout joined to this machine's service, starting it if needed (what the window runs over ssh) |
 
@@ -207,7 +218,8 @@ A record still in flight has a start and no end: the overview marks where it sta
 
 | File | What it holds |
 | --- | --- |
-| `src/daemon.rs` | the agent service: sessions, their logs, `attach` |
+| `src/daemon.rs` | the agent service: sessions, `attach` |
+| `src/log.rs` | a session's log: on disk, folded at the end of each turn |
 | `src/proto.rs` | what the window and the service say to each other |
 | `src/hub.rs` | the window's connection to the service, its session list |
 | `src/acp.rs` | the ACP connection on a thread of its own |
@@ -223,6 +235,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/install-macos.sh` | Agent Client.app, on macOS |
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 | `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
+| `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces, the window opening it, a restart |
 
 ## License
 

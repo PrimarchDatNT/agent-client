@@ -42,6 +42,23 @@ enum Incoming {
     Down(String),
 }
 
+/// The most messages from the service applied in one update.
+const BATCH: usize = 512;
+
+/// Lets the UI thread do its other work (draw a frame) before this task goes on.
+async fn yield_now() {
+    let mut once = false;
+    futures::future::poll_fn(|c| {
+        if std::mem::replace(&mut once, true) {
+            std::task::Poll::Ready(())
+        } else {
+            c.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await
+}
+
 pub struct Hub {
     target: Target,
     /// the agent command of new sessions, as the service's machine runs it
@@ -56,6 +73,8 @@ pub struct Hub {
     pub sessions: Vec<SessionInfo>,
     pub selected: Option<String>,
     views: HashMap<String, Entity<ChatView>>,
+    /// the text being typed in a view the service reset (`FromService::Reset`), for the view made again
+    drafts: HashMap<String, String>,
     /// each session folder's listing, for its icon (None while it is listed)
     pub folders: HashMap<String, Option<Arc<Folder>>>,
     /// a New sent from here: its Opened selects the session
@@ -99,8 +118,25 @@ impl Hub {
                 let (tx, rx) = async_channel::unbounded();
                 std::thread::Builder::new().name("service".into()).spawn(move || connection(target, tx)).expect("service thread");
                 while let Ok(m) = rx.recv().await {
-                    if this.update(cx, |h, cx| h.on_incoming(m, cx)).is_err() {
+                    // what has come already goes in one update (a session's history is thousands of lines), and
+                    // the window draws between batches
+                    let mut batch = vec![m];
+                    while batch.len() < BATCH
+                        && let Ok(m) = rx.try_recv()
+                    {
+                        batch.push(m);
+                    }
+                    let more = !rx.is_empty();
+                    let applied = this.update(cx, |h, cx| {
+                        for m in batch {
+                            h.on_incoming(m, cx);
+                        }
+                    });
+                    if applied.is_err() {
                         return;
+                    }
+                    if more {
+                        yield_now().await;
                     }
                 }
                 cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -159,6 +195,7 @@ impl Hub {
             sessions: vec![],
             selected: None,
             views: HashMap::new(),
+            drafts: HashMap::new(),
             folders: HashMap::new(),
             asked_new: false,
             listed: false,
@@ -210,6 +247,7 @@ impl Hub {
             sessions,
             selected: Some(selected.to_string()),
             views: HashMap::from([(selected.to_string(), view)]),
+            drafts: HashMap::new(),
             folders: folders.into_iter().map(|(cwd, f)| (cwd, Some(Arc::new(f)))).collect(),
             asked_new: false,
             listed: true,
@@ -316,6 +354,16 @@ impl Hub {
         self.send(ToService::Close { sid: sid.to_string() });
     }
 
+    /// A closed session (its agent gone: the service restarted, the agent exited) opened again with the agent's
+    /// history of it (ACP `session/load`), in a new session that takes its place.
+    pub fn continue_session(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let Some(info) = self.sessions.iter().find(|s| s.sid == sid && !s.acp.is_empty()).cloned() else { return };
+        self.asked_new = true;
+        self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title });
+        self.send(ToService::Close { sid: sid.to_string() });
+        cx.notify();
+    }
+
     fn on_incoming(&mut self, m: Incoming, cx: &mut Context<Self>) {
         match m {
             Incoming::Up(out) => {
@@ -339,7 +387,9 @@ impl Hub {
                 if !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
                     self.selected = list.iter().max_by_key(|s| s.last).map(|s| s.sid.clone());
                 }
-                if list.is_empty() && !self.listed && !self.asked_new {
+                // a service with nothing running (none, or only sessions closed when it last stopped): a new one,
+                // as when the window opens
+                if list.iter().all(|s| s.status == Status::Closed) && !self.listed && !self.asked_new {
                     self.asked_new = true;
                     self.send(ToService::New { agent: self.agent.clone(), cwd: self.cwd.clone(), load: String::new(), title: String::new() });
                 }
@@ -387,6 +437,25 @@ impl Hub {
                     v.update(cx, |v, cx| v.on_logged(seq, at, *ev, cx));
                 }
             }
+            Incoming::Msg(FromService::Reset { sid }) => {
+                // made again when shown (`render`), attached from 1; what was being typed stays
+                if let Some(v) = self.views.remove(&sid) {
+                    let draft = v.read(cx).draft(cx);
+                    if !draft.is_empty() {
+                        self.drafts.insert(sid, draft);
+                    }
+                }
+            }
+            Incoming::Msg(FromService::Traffic { sid, upto }) => {
+                if let Some(v) = self.views.get(&sid) {
+                    v.update(cx, |v, _| v.traffic_begin(upto));
+                }
+            }
+            Incoming::Msg(FromService::TrafficEnd { sid }) => {
+                if let Some(v) = self.views.get(&sid) {
+                    v.update(cx, |v, cx| v.traffic_end(cx));
+                }
+            }
             Incoming::Msg(FromService::Err { msg }) => eprintln!("agent-client: the service says: {msg}"),
         }
         cx.notify();
@@ -432,6 +501,9 @@ impl Render for Hub {
                 let hub = cx.entity().downgrade();
                 let place = self.place(&info.cwd);
                 let view = cx.new(|cx| ChatView::for_session(hub, info, place, window, cx));
+                if let Some(draft) = self.drafts.remove(&sid) {
+                    view.update(cx, |v, cx| v.set_draft(draft, window, cx));
+                }
                 self.views.insert(sid.clone(), view);
                 self.send(ToService::Attach { sid: sid.clone(), from: 1 });
             }

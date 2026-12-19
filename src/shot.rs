@@ -4,7 +4,8 @@
 //! a made-up conversation. Env: SHOT_ACP / SHOT_PLAIN pick the inspector (traffic / none), SHOT_RUNNING draws
 //! a turn in progress (spinners), SHOT_FONTS draws the font-weight test instead of the window, SHOT_SESSIONS the
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
-//! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds.
+//! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds; its
+//! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp.
 //! SHOT_HISTORY puts three made-up past sessions in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's trash asks to
 //! delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
 
@@ -38,7 +39,11 @@ pub fn run(out: &Path, replay: Option<&Path>) {
             }
             if std::env::var_os("SHOT_LIVE").is_some() {
                 let home = std::env::var("HOME").unwrap_or_default();
-                let hub = cx.new(|cx| crate::hub::Hub::new(crate::hub::Target::Local, vec!["hermes-acp".into()], vec!["hermes-acp".into()], home, "local".into(), cx));
+                let agent: Vec<String> = match std::env::var("SHOT_AGENT") {
+                    Ok(a) if !a.trim().is_empty() => a.split_whitespace().map(String::from).collect(),
+                    _ => vec!["hermes-acp".into()],
+                };
+                let hub = cx.new(|cx| crate::hub::Hub::new(crate::hub::Target::Local, agent.clone(), agent, home, "local".into(), cx));
                 return cx.new(|cx| Root::new(hub, window, cx));
             }
             if std::env::var_os("SHOT_SESSIONS").is_some() {
@@ -214,7 +219,7 @@ fn replayed(text: &str) -> (Thread, ApiTrace, Vec<TraceLine>) {
             "in" => Dir::In,
             _ => Dir::Err,
         };
-        trace.push(TraceLine { at: at.trim().trim_end_matches('s').parse().unwrap_or(0.0), dir, text: line.to_string() });
+        trace.push(TraceLine { seq: trace.len() as u64 + 1, at: at.trim().trim_end_matches('s').parse().unwrap_or(0.0), dir, text: line.to_string() });
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { continue };
         match (dir, v.get("method").and_then(|m| m.as_str())) {
             (Dir::In, Some("session/update")) => {

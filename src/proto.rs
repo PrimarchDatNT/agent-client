@@ -3,7 +3,9 @@
 //!
 //! Every session's events are logged in the service with a sequence number. A window attaches to a session
 //! with the first number it lacks and gets the logged events from there on, then the new ones as they come:
-//! a window opened later, or one that lost its connection, catches up without gaps or repeats.
+//! a window opened later, or one that lost its connection, catches up without gaps or repeats. The log is
+//! folded at the end of each turn (`log.rs`): from 1, a window gets each finished turn's messages whole, then
+//! every event since; one that comes back from inside the folded part is told to start again (`Reset`).
 //!
 //! Compatibility: messages and fields are only ever added (new fields `#[serde(default)]`), never changed or
 //! removed, so a window and a service from different builds keep talking. A line that doesn't parse is skipped.
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -40,8 +42,11 @@ pub enum ToService {
     Cancel { sid: String },
     /// the option picked for a permission request (None cancels it), and its name for the log
     Permission { sid: String, id: u64, option: Option<String>, label: String },
-    /// end the session: its agent process stops
+    /// end the session: its agent process stops, its log goes
     Close { sid: String },
+    /// the raw traffic lines of the session's folded turns, for the traffic panel: answered with `Traffic`,
+    /// the lines, `TrafficEnd` (v4)
+    Traffic { sid: String },
     /// one of the session's config options as the agent offers them (ACP `session/set_config_option`): the
     /// reasoning effort, the model, the edit policy; the options come back as a config update (v2)
     SetConfig { sid: String, id: String, value: String },
@@ -65,6 +70,13 @@ pub enum FromService {
     Event { sid: String, seq: u64, at: u64, ev: Box<Event> },
     /// the session this connection's `New` opened
     Opened { sid: String },
+    /// the window's view of the session can't go on from where it asked (the log was folded past it): it
+    /// drops the view and attaches again from 1 (v4, only to windows whose Hello says 4 or more)
+    Reset { sid: String },
+    /// the session's `Trace` events up to `upto` follow, as `Event` lines with their own seqs (already past for
+    /// the window: they go to its traffic panel), then `TrafficEnd` (v4)
+    Traffic { sid: String, upto: u64 },
+    TrafficEnd { sid: String },
     Err { msg: String },
 }
 

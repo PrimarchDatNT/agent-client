@@ -67,6 +67,8 @@ enum Pane {
 }
 
 pub struct TraceLine {
+    /// the event's seq in the session's log
+    pub seq: u64,
     pub at: f32,
     pub dir: Dir,
     pub text: String,
@@ -88,6 +90,12 @@ pub struct ChatView {
     trace_rows: Vec<TraceRow>,
     trace_open: HashSet<usize>,
     trace_list: ListState,
+    /// the folded turns' traffic was asked for (the service sends it only on request, `ToService::Traffic`), and
+    /// while it comes, the seq it goes up to and its lines so far
+    traffic_asked: bool,
+    traffic_in: Option<(u64, Vec<TraceLine>)>,
+    /// the trajectory is behind the API trace: made again before the next frame (once for many events)
+    ledger_stale: bool,
     /// token use of the last finished turn, from the prompt's result
     turn: Option<String>,
     api: ApiTrace,
@@ -196,6 +204,9 @@ impl ChatView {
             trace_rows,
             trace_open: HashSet::new(),
             trace_list,
+            traffic_asked: false,
+            traffic_in: None,
+            ledger_stale: false,
             turn,
             api,
             api_more: 0,
@@ -358,17 +369,64 @@ impl ChatView {
 
     /// An event of the session's log, as the service sent it: `seq` its number, `at` when it was logged.
     pub fn on_logged(&mut self, seq: u64, at: u64, ev: Event, cx: &mut Context<Self>) {
+        // the folded turns' traffic, asked for by the traffic panel: lines this view has had in their place
+        if let Some((upto, lines)) = &mut self.traffic_in
+            && seq <= *upto
+        {
+            if let Event::Trace(dir, text) = ev {
+                lines.push(TraceLine { seq, at: at.saturating_sub(self.created_ms) as f32 / 1000., dir, text });
+            }
+            return;
+        }
         if seq <= self.last_seq {
             return;
         }
         self.last_seq = seq;
-        self.on_event(ev, at, cx);
+        self.on_event(ev, seq, at, cx);
     }
 
-    fn on_event(&mut self, ev: Event, at: u64, cx: &mut Context<Self>) {
+    /// The folded turns' traffic follows (`FromService::Traffic`), up to `upto`.
+    pub fn traffic_begin(&mut self, upto: u64) {
+        self.traffic_in = Some((upto, vec![]));
+    }
+
+    /// The folded turns' traffic has come: it takes the place of the few lines of theirs the view had (requests
+    /// and answers; the folded log has no raw `session/update` lines).
+    pub fn traffic_end(&mut self, cx: &mut Context<Self>) {
+        let Some((upto, mut lines)) = self.traffic_in.take() else { return };
+        lines.extend(self.trace.drain(..).filter(|l| l.seq > upto));
+        self.trace = lines;
+        self.trace_rows.clear();
+        for (i, l) in self.trace.iter().enumerate() {
+            fold_in(&mut self.trace_rows, i, l);
+        }
+        self.trace_open.clear();
+        self.trace_list.reset(self.trace_rows.len());
+        cx.notify();
+    }
+
+    /// The traffic panel shows: the folded turns' traffic is asked for, once (a service before v4 sent it all).
+    fn want_traffic(&mut self, cx: &mut Context<Self>) {
+        if self.traffic_asked || self.last_seq == 0 || !self.hub_entity().is_some_and(|h| h.read(cx).service_version >= 4) {
+            return;
+        }
+        self.traffic_asked = true;
+        self.tell(ToService::Traffic { sid: self.sid.clone() }, cx);
+    }
+
+    /// The text being typed.
+    pub fn draft(&self, cx: &gpui::App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    pub fn set_draft(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.set_value(text, window, cx));
+    }
+
+    fn on_event(&mut self, ev: Event, seq: u64, at: u64, cx: &mut Context<Self>) {
         match ev {
             Event::Trace(dir, text) => {
-                let line = TraceLine { at: at.saturating_sub(self.created_ms) as f32 / 1000., dir, text };
+                let line = TraceLine { seq, at: at.saturating_sub(self.created_ms) as f32 / 1000., dir, text };
                 if let Some(u) = turn_usage(&line) {
                     self.turn = Some(u);
                 }
@@ -444,7 +502,7 @@ impl ChatView {
                     if c.new && follow {
                         self.tree_scroll.scroll_to_bottom();
                     }
-                    self.refresh_ledger();
+                    self.ledger_stale = true;
                 }
             }
         }
@@ -1484,6 +1542,7 @@ impl ChatView {
                         .child(format!("Working… ({secs}s · esc to interrupt)")),
                 )
             })
+            .when(self.state == State::Closed, |d| d.child(self.closed_bar(cx)))
             .child(
                 // the prompt, and under it in the same box the pickers and the context (`composer_bar`)
                 v_flex()
@@ -1505,6 +1564,46 @@ impl ChatView {
                     )
                     .child(self.composer_bar(cx)),
             )
+            .into_any_element()
+    }
+
+    /// Above a closed session's composer: why it closed, and Continue when the agent can open it again with its
+    /// history (`Hub::continue_session`).
+    fn closed_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let info = self.hub_entity().and_then(|h| h.read(cx).sessions.iter().find(|i| i.sid == self.sid).cloned());
+        let why = info.as_ref().map(|i| i.closed.clone()).filter(|w| !w.is_empty()).unwrap_or_else(|| "closed".into());
+        let can = info.is_some_and(|i| !i.acp.is_empty()) && self.connected(cx);
+        let line = if can { format!("Closed: {why}. Continue opens it again, with its history.") } else { format!("Closed: {why}.") };
+        h_flex()
+            .px(px(22.))
+            .pb(px(8.))
+            .gap(px(10.))
+            .text_size(px(13.))
+            .text_color(c(FG_MUTED))
+            .child(div().flex_1().min_w_0().truncate().child(line))
+            .when(can, |d| {
+                d.child(
+                    div()
+                        .id("continue")
+                        .h(px(26.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(ca(ACCENT, 0.12))
+                        .border_1()
+                        .border_color(ca(ACCENT, 0.6))
+                        .text_color(c(ACCENT))
+                        .cursor_pointer()
+                        .child("Continue")
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if let Some(h) = this.hub_entity() {
+                                let sid = this.sid.clone();
+                                h.update(cx, |h, cx| h.continue_session(&sid, cx));
+                            }
+                        })),
+                )
+            })
             .into_any_element()
     }
 
@@ -1578,7 +1677,8 @@ impl ChatView {
                     move |ix, _window, cx| trace_row(&view, ix, cx)
                 })
                 .size_full();
-                ("ACP TRAFFIC".into(), format!("{} lines · click a row for its JSON", self.trace.len()), div().size_full().pb(px(8.)).child(rows).into_any_element())
+                let loading = if self.traffic_in.is_some() { " · the earlier ones coming…" } else { "" };
+                ("ACP TRAFFIC".into(), format!("{} lines{loading} · click a row for its JSON", self.trace.len()), div().size_full().pb(px(8.)).child(rows).into_any_element())
             }
             Inspect::Rec(at) => {
                 self.traj.find(at)?;
@@ -1730,6 +1830,12 @@ impl Render for ChatView {
         // the inputs' focus/blur listeners were bound to the window they were made in (the component
         // subscribes once, in new): a view rendered in a new window — reopened from the tray — gets new
         // inputs, with the text being typed copied over
+        if std::mem::take(&mut self.ledger_stale) {
+            self.refresh_ledger();
+        }
+        if self.inspect == Inspect::Acp {
+            self.want_traffic(cx);
+        }
         if self.input_window != window.window_handle().window_id() {
             self.input_window = window.window_handle().window_id();
             let text = self.input.read_with(cx, |s, _| s.value().to_string());

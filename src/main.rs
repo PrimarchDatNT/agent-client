@@ -22,6 +22,7 @@ mod api;
 mod daemon;
 mod hub;
 mod icons;
+mod log;
 mod notify;
 mod proto;
 #[cfg(feature = "shot")]

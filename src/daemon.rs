@@ -7,14 +7,15 @@
 //!
 //! - One service per user, started by the first window that needs it (`connect`), detached with `setsid`; a
 //!   lock file keeps a second one from starting. Socket `agentd.sock` (0600, in a 0700 folder: `dir()`), its
-//!   log `agentd.log` beside it. It leaves after a minute with no session and no window.
+//!   log `agentd.log` beside it.
 //! - `agent-client attach`: stdin and stdout joined to the service's socket, starting the service when none
 //!   runs. A window reaches a service on another machine through it: `ssh -T hp agent-client attach`.
 //! - A session's agent runs until a window closes the session (or the agent exits). The service is its parent:
 //!   the ACP crate kills the agent's process group when the connection ends, and an agent left behind by a
 //!   service that died reads EOF on stdin.
-//! - The logs are in memory: a service that ends (killed, the machine restarted) loses its sessions; Hermes
-//!   keeps the conversation itself.
+//! - The logs are on disk and folded (`log.rs`): a service that ends (killed, the machine restarted) has its
+//!   sessions again when it starts, closed, with their history; continuing one opens the agent's session again
+//!   (`session/load`). It leaves after a minute with no running session and no window.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -31,6 +32,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::v1::schema::{PermissionOptionId, SessionUpdate};
 
 use crate::acp::{self, Event};
+use crate::log::{FOLD_AT, Log, Replay};
 use crate::proto::{FromService, SessionInfo, Status, ToService, VERSION, now_ms};
 
 /// With no session and no window for this long, the service leaves.
@@ -50,6 +52,22 @@ pub fn dir() -> PathBuf {
         Some(d) => PathBuf::from(d).join("agent-client"),
         None => home.join(".cache/agent-client"),
     }
+}
+
+/// Where the sessions' logs are kept, as they outlive the service: `AGENT_CLIENT_DIR` when set (a test keeps to
+/// its folder), else `~/Library/Application Support/agent-client` (macOS), `$XDG_STATE_HOME/agent-client`
+/// (`~/.local/state/agent-client`).
+pub fn sessions_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("AGENT_CLIENT_DIR") {
+        return PathBuf::from(d).join("sessions");
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let state = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support")
+    } else {
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".local/state"))
+    };
+    state.join("agent-client/sessions")
 }
 
 fn socket_path() -> PathBuf {
@@ -132,8 +150,8 @@ pub fn attach() -> i32 {
 
 struct Session {
     info: SessionInfo,
-    /// every event, serialized as the `FromService::Event` line windows get; seq = index + 1
-    log: Vec<Arc<str>>,
+    /// every event, as the `FromService::Event` line windows get: folded, and on disk (`log.rs`)
+    log: Log,
     commands: Option<async_channel::Sender<acp::Command>>,
     /// the connections attached to it
     watchers: HashSet<u64>,
@@ -141,11 +159,16 @@ struct Session {
     pending: HashSet<u64>,
 }
 
+/// A connection: its outgoing lines, and the version its Hello said (0 before it).
+struct Client {
+    tx: mpsc::Sender<Arc<str>>,
+    version: u32,
+}
+
 #[derive(Default)]
 struct Inner {
     sessions: BTreeMap<String, Session>,
-    /// each connection's outgoing lines
-    clients: HashMap<u64, mpsc::Sender<Arc<str>>>,
+    clients: HashMap<u64, Client>,
     next_client: u64,
     next_session: u64,
     empty_since: Option<Instant>,
@@ -164,6 +187,14 @@ fn line(msg: &FromService) -> Arc<str> {
     serde_json::to_string(msg).unwrap_or_default().into()
 }
 
+fn seq_of(line: &str) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Seq {
+        seq: u64,
+    }
+    serde_json::from_str::<Seq>(line).ok().map(|s| s.seq)
+}
+
 impl Inner {
     fn list(&self) -> Arc<str> {
         line(&FromService::Sessions { list: self.sessions.values().map(|s| s.info.clone()).collect() })
@@ -171,14 +202,14 @@ impl Inner {
 
     fn broadcast_list(&self) {
         let l = self.list();
-        for tx in self.clients.values() {
-            let _ = tx.send(l.clone());
+        for c in self.clients.values() {
+            let _ = c.tx.send(l.clone());
         }
     }
 
     fn send(&self, client: u64, msg: &FromService) {
-        if let Some(tx) = self.clients.get(&client) {
-            let _ = tx.send(line(msg));
+        if let Some(c) = self.clients.get(&client) {
+            let _ = c.tx.send(line(msg));
         }
     }
 
@@ -188,6 +219,8 @@ impl Inner {
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let before = s.info.clone();
         let at = now_ms();
+        // a turn's end folds its streamed pieces (and a session's end all that is left)
+        let fold = matches!(ev, Event::TurnEnded(_) | Event::Closed(_));
         let i = &mut s.info;
         i.last = at;
         match &ev {
@@ -231,17 +264,24 @@ impl Inner {
             }
             _ => {}
         }
-        let seq = s.log.len() as u64 + 1;
+        let seq = s.log.next_seq();
         let l = line(&FromService::Event { sid: sid.to_string(), seq, at, ev: Box::new(ev) });
         s.log.push(l.clone());
         for w in &s.watchers {
-            if let Some(tx) = self.clients.get(w) {
-                let _ = tx.send(l.clone());
+            if let Some(c) = self.clients.get(w) {
+                let _ = c.tx.send(l.clone());
             }
         }
-        // `last` alone changes with every event: the list goes out only when something it shows changed
+        if fold || s.log.tail.len() >= FOLD_AT {
+            s.log.fold();
+        }
+        // `last` alone changes with every event: the list goes out (and to disk) only when something it shows
+        // changed, or with a fold
         let mut after = s.info.clone();
         after.last = before.last;
+        if after != before || fold {
+            s.log.save_info(&s.info);
+        }
         if after != before {
             self.broadcast_list();
         }
@@ -279,6 +319,10 @@ pub fn run() -> i32 {
     log(&format!("started, pid {}, socket {}", std::process::id(), path.display()));
     let service = Service::default();
     service.lock().empty_since = Some(Instant::now());
+    let sessions = sessions_dir();
+    // the user's conversations: theirs only
+    let _ = fs::create_dir_all(&sessions).and_then(|_| fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700)));
+    restore(&service, &sessions);
     {
         let service = service.clone();
         std::thread::spawn(move || idle_exit(service, path, lock));
@@ -295,11 +339,29 @@ fn log(msg: &str) {
     eprintln!("{} agentd: {msg}", now_ms() / 1000);
 }
 
+/// The sessions a service before this one left on disk: closed (their agent went with it), their history kept.
+fn restore(service: &Service, dir: &Path) {
+    let mut g = service.lock();
+    let mut n = 0;
+    for (info, log) in crate::log::load_all(dir) {
+        let (sid, alive) = (info.sid.clone(), info.status != Status::Closed);
+        g.sessions.insert(sid.clone(), Session { info, log, commands: None, watchers: HashSet::new(), pending: HashSet::new() });
+        if alive {
+            g.record(&sid, Event::Closed("the agent service stopped".into()));
+        }
+        n += 1;
+    }
+    if n > 0 {
+        log(&format!("{n} sessions back from {}", dir.display()));
+    }
+}
+
 fn idle_exit(service: Service, path: PathBuf, _lock: File) {
     loop {
         std::thread::sleep(Duration::from_secs(5));
         let mut g = service.lock();
-        if !g.sessions.is_empty() || !g.clients.is_empty() {
+        // closed sessions are only their logs, on disk: they keep nothing running
+        if g.sessions.values().any(|s| s.commands.is_some()) || !g.clients.is_empty() {
             g.empty_since = None;
             continue;
         }
@@ -320,7 +382,7 @@ fn serve(service: Service, stream: UnixStream) {
         let mut g = service.lock();
         g.next_client += 1;
         let id = g.next_client;
-        g.clients.insert(id, tx);
+        g.clients.insert(id, Client { tx, version: 0 });
         id
     };
     std::thread::spawn(move || write_lines(write_half, rx));
@@ -362,11 +424,12 @@ fn write_lines(stream: UnixStream, rx: mpsc::Receiver<Arc<str>>) {
 fn handle(service: &Service, client: u64, msg: ToService) {
     let mut g = service.lock();
     match msg {
-        ToService::Hello { .. } => {
+        ToService::Hello { version } => {
             g.send(client, &FromService::Hello { version: VERSION, pid: std::process::id() });
             let l = g.list();
-            if let Some(tx) = g.clients.get(&client) {
-                let _ = tx.send(l);
+            if let Some(c) = g.clients.get_mut(&client) {
+                c.version = version;
+                let _ = c.tx.send(l);
             }
         }
         ToService::New { agent, cwd, load, title } => {
@@ -380,7 +443,8 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             let (cmd_tx, cmd_rx) = async_channel::unbounded();
             acp::spawn(agent.clone(), PathBuf::from(&cwd), (!load.is_empty()).then_some(load), true, ev_tx, cmd_rx);
             let info = SessionInfo { sid: sid.clone(), agent: agent.clone(), cwd, created, last: created, title, ..Default::default() };
-            g.sessions.insert(sid.clone(), Session { info, log: vec![], commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
+            let log = Log::create(sessions_dir().join(&sid), &info);
+            g.sessions.insert(sid.clone(), Session { info, log, commands: Some(cmd_tx), watchers: HashSet::new(), pending: HashSet::new() });
             g.send(client, &FromService::Opened { sid: sid.clone() });
             g.broadcast_list();
             let service = service.clone();
@@ -402,15 +466,43 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 .expect("session thread");
         }
         ToService::Attach { sid, from } => {
-            let Some(tx) = g.clients.get(&client).cloned() else { return };
+            let Some((tx, version)) = g.clients.get(&client).map(|c| (c.tx.clone(), c.version)) else { return };
             let Some(s) = g.sessions.get_mut(&sid) else {
                 g.send(client, &FromService::Err { msg: format!("no session {sid}") });
                 return;
             };
-            for l in s.log.iter().skip(from.saturating_sub(1) as usize) {
-                let _ = tx.send(l.clone());
+            match s.log.replay(from, version >= 4) {
+                Replay::Lines(lines) => {
+                    for l in lines {
+                        let _ = tx.send(l);
+                    }
+                    s.watchers.insert(client);
+                }
+                // the window attaches again from 1
+                Replay::Reset => {
+                    let _ = tx.send(line(&FromService::Reset { sid }));
+                }
             }
-            s.watchers.insert(client);
+        }
+        ToService::Traffic { sid } => {
+            let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
+            let Some((path, len, upto)) = g.sessions.get(&sid).and_then(|s| s.log.traffic()) else {
+                g.send(client, &FromService::TrafficEnd { sid });
+                return;
+            };
+            let _ = tx.send(line(&FromService::Traffic { sid: sid.clone(), upto }));
+            // read off the lock: the lines up to `upto` (a fold may be writing after them)
+            std::thread::spawn(move || {
+                if let Ok(f) = File::open(&path) {
+                    for l in BufReader::new(f.take(len)).lines() {
+                        let Ok(l) = l else { break };
+                        if seq_of(&l).is_some_and(|seq| seq <= upto) && tx.send(l.into()).is_err() {
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(line(&FromService::TrafficEnd { sid }));
+            });
         }
         ToService::Detach { sid } => {
             if let Some(s) = g.sessions.get_mut(&sid) {
@@ -459,8 +551,9 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             }
         }
         ToService::Close { sid } => {
-            // dropping the commands ends the connection, and the ACP crate kills the agent
-            if g.sessions.remove(&sid).is_some() {
+            // dropping the commands ends the connection, and the ACP crate kills the agent; its log goes
+            if let Some(mut s) = g.sessions.remove(&sid) {
+                s.log.remove();
                 log(&format!("session {sid}: closed"));
                 g.broadcast_list();
             }
@@ -579,7 +672,7 @@ mod tests {
 
     fn session(inner: &mut Inner, sid: &str) {
         let info = SessionInfo { sid: sid.into(), ..Default::default() };
-        inner.sessions.insert(sid.into(), Session { info, log: vec![], commands: None, watchers: HashSet::new(), pending: HashSet::new() });
+        inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new() });
     }
 
     #[test]
@@ -602,7 +695,7 @@ mod tests {
         let mut inner = Inner::default();
         session(&mut inner, "s");
         let (tx, rx) = mpsc::channel();
-        inner.clients.insert(1, tx);
+        inner.clients.insert(1, Client { tx, version: VERSION });
         inner.sessions.get_mut("s").unwrap().watchers.insert(1);
         let status = |inner: &Inner| inner.sessions["s"].info.status;
 
@@ -638,7 +731,8 @@ mod tests {
         assert_eq!(events.iter().map(|e| e.0).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6]);
         assert!(matches!(&events[3].1, Event::Answered { id: 7, label } if label == "Allow once"));
         assert!(matches!(&events[2].1, Event::Permission { id: 7, request } if request.options.len() == 1));
-        // the log replays the same lines
-        assert_eq!(inner.sessions["s"].log.len(), 6);
+        // the turn's end folded the log: it replays the same events
+        let log = &inner.sessions["s"].log;
+        assert_eq!((log.folded.len(), log.tail.len(), log.next_seq()), (6, 0, 7));
     }
 }
