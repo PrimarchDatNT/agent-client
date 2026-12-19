@@ -46,8 +46,7 @@ pub fn run(out: &Path, replay: Option<&Path>) {
             let view = cx.new(|cx| {
                 let mut v = ChatView::new("hermes-agent".into(), "hp · ~/gp-creative".into(), thread, api, trace, None, window, cx);
                 // a Python project in git: the session's icon by claude-sessions' rules
-                let entries = ["pyproject.toml", ".git", "gpc.py"].map(String::from).into_iter().collect();
-                v.set_folder("/home/datnt/gp-creative", crate::icons::Folder { home: "/home/datnt".into(), entries });
+                v.set_folder("/home/datnt/gp-creative", crate::icons::Folder::flat("/home/datnt/gp-creative", "/home/datnt", &["pyproject.toml", ".git", "gpc.py"]));
                 v.expand_for_shot();
                 v
             });
@@ -129,11 +128,11 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
         info("b", "/home/datnt/gp-creative", "", Status::Ready, 20),
         info("c", "/home/datnt", "Weekly push plan", Status::Waiting, 5),
     ];
-    let folder = |names: &[&str]| crate::icons::Folder { home: "/home/datnt".into(), entries: names.iter().map(|s| s.to_string()).collect() };
+    let folder = |cwd: &str, names: &[&str]| (cwd.to_string(), crate::icons::Folder::flat(cwd, "/home/datnt", names));
     let folders = vec![
-        ("/home/datnt/Projects/btfix".to_string(), folder(&["Cargo.toml", "src", ".git"])),
-        ("/home/datnt/gp-creative".to_string(), folder(&["pyproject.toml", ".git", "gpc.py"])),
-        ("/home/datnt".to_string(), folder(&["Desktop", "Projects"])),
+        folder("/home/datnt/Projects/btfix", &["Cargo.toml", "src", ".git"]),
+        folder("/home/datnt/gp-creative", &["pyproject.toml", ".git", "gpc.py"]),
+        folder("/home/datnt", &["Desktop", "Projects"]),
     ];
     let selected = sessions[1].clone();
     let hub = cx.new(|cx| {

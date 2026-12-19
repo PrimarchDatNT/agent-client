@@ -1343,7 +1343,7 @@ impl ChatView {
             .text_size(px(13.))
             .child(self.pane_tabs(cx))
             .child(match self.pane {
-                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(TERM_SIZE)).text_color(c(term_fg())).child(chat).into_any_element(),
+                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(term_size())).text_color(c(term_fg())).child(chat).into_any_element(),
                 Pane::Trajectory => div().flex_1().min_h_0().child(self.ledger_pane(cx)).into_any_element(),
             })
             .when_some(working, |d, (frame, secs)| {
@@ -1352,7 +1352,7 @@ impl ChatView {
                         .px(px(22.))
                         .pb(px(8.))
                         .gap(px(10.))
-                        .text_size(px(TERM_SIZE))
+                        .text_size(px(term_size()))
                         .text_color(c(TERM_RED))
                         .child(spinner_el(frame, 3.5, TERM_RED))
                         .child(format!("Working… ({secs}s · esc to interrupt)")),
@@ -1373,7 +1373,7 @@ impl ChatView {
                             .pb(px(3.))
                             .gap(px(8.))
                             .items_start()
-                            .text_size(px(TERM_SIZE))
+                            .text_size(px(term_size()))
                             .child(div().pt(px(3.)).text_color(c(TERM_DIM)).child(">"))
                             .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).text_color(c(term_fg())).child(gpui_component::Sizable::with_size(Textarea::new(&self.input).appearance(false), gpui_component::Size::Large))),
                     )
@@ -1455,9 +1455,7 @@ impl ChatView {
                 ("ACP TRAFFIC".into(), format!("{} lines · click a row for its JSON", self.trace.len()), div().size_full().pb(px(8.)).child(rows).into_any_element())
             }
             Inspect::Rec(at) => {
-                if self.traj.find(at).is_none() {
-                    return None;
-                }
+                self.traj.find(at)?;
                 let tab = self.tab.min(crate::trajectory::tabs(&self.api, at).len() - 1);
                 let sections: Vec<AnyElement> = crate::trajectory::sections(&self.api, &self.traj, at, tab)
                     .into_iter()
@@ -1567,7 +1565,11 @@ impl ChatView {
             .border_color(c(BORDER))
             .text_size(px(11.5))
             .child(h_flex().flex_none().gap(px(6.)).child(div().size(px(7.)).rounded_full().bg(c(color))).child(div().text_color(c(FG_MUTED)).child(label)))
-            .child(div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right"))
+            .child(match crate::style::terminal_error(cx).or_else(|| crate::icons::error(cx)) {
+                // claude-sessions says this in a toast; here it stays until the file is right again
+                Some(error) => div().id("file-error").min_w_0().truncate().text_color(c(DANGER)).child(error.clone()).tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(error.clone()).build(w, cx)).into_any_element(),
+                None => div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right").into_any_element(),
+            })
             .child(div().flex_1())
             .child(div().flex_none().text_color(c(FG_MUTED)).child(trace))
             .when_some(service, |d, (text, color)| d.child(div().flex_none().max_w(px(420.)).truncate().text_color(c(color)).child(text)))
@@ -2412,11 +2414,13 @@ fn trace_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
 /// Adds line `i` to the rows: onto the last row when both are the same kind of streamed chunk.
 fn fold_in(rows: &mut Vec<TraceRow>, i: usize, line: &TraceLine) {
     let key = summary(line);
-    if let Some(last) = rows.last_mut() {
-        if last.key == key && key.ends_with("_chunk") && last.first + last.count == i {
-            last.count += 1;
-            return;
-        }
+    if let Some(last) = rows.last_mut()
+        && last.key == key
+        && key.ends_with("_chunk")
+        && last.first + last.count == i
+    {
+        last.count += 1;
+        return;
     }
     rows.push(TraceRow { first: i, count: 1, key });
 }

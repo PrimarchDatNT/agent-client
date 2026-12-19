@@ -599,7 +599,7 @@ pub fn thousands(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -1027,10 +1027,11 @@ fn call_timing(trace: &ApiTrace, traj: &Trajectory, ix: usize, c: &Call) -> Vec<
                 lines.push(format!("total          {}", dur(d)));
             }
             let out_tokens = res["usage"]["output_tokens"].as_u64().unwrap_or(0);
-            if let (Some(d), Some(t)) = (total, ttfb) {
-                if out_tokens > 0 && d - t > 0.05 {
-                    lines.push(format!("speed          {:.0} tokens/s   ({out_tokens} tokens over {})", out_tokens as f64 / (d - t), dur(d - t)));
-                }
+            if let (Some(d), Some(t)) = (total, ttfb)
+                && out_tokens > 0
+                && d - t > 0.05
+            {
+                lines.push(format!("speed          {:.0} tokens/s   ({out_tokens} tokens over {})", out_tokens as f64 / (d - t), dur(d - t)));
             }
         }
         None if c.error.is_some() => lines.push("failed         (no response)".into()),

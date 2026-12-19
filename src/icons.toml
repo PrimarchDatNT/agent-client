@@ -1,17 +1,27 @@
 # Icon rules of Claude Sessions (github.com/PrimarchDatNT/claude-sessions, src/icons.rs), which agent-client
 # shares: it reads ~/.config/claude-sessions/icons.toml when that file exists, these defaults otherwise.
 # Edit and save that file: both apps reload it within a few seconds.
+#
+# Icon rules for Claude Sessions. Edit and save: the app reloads them within a few seconds.
 # icon = a Papirus icon name (the .svg file name without the extension), e.g. "smartphone", "dev.zed.Zed".
-# Names: ls ~/.local/share/icons/Papirus-Dark/64x64/{apps,categories,devices,mimetypes,places}
-# Order: an icon pinned to the session (claude-sessions only: right-click → Change icon…) → [[project]] → [[topic]]
-# → [[place]] → default.
+# Every icon and its name: right-click a session → Change icon… → All icons (hover an icon for its name).
+#
+# Every clue below that fits a session is a candidate; the strongest wins:
+#   1. an icon pinned to the session (right-click → Change icon…)
+#   2. a [[topic]] rule on the session's title, then an installed app's name in it ("KDE", "Slack": no rule needed)
+#   3. an icon pinned to another session of the same project (git repo or project folder): pin one, the rest follow
+#   4. a [[topic]] rule or an app's name on the folder's name (~/StudioProjects/password-manager → password)
+#   5. the project type: a [[project]] marker file in the folder or up to its git root
+#   6. a general [[topic]] rule (general = true): on the title, then on the folder's name
+#   7. [[place]] rules, then the three keys below
 
 # These three keys must come BEFORE any [[...]] table (TOML: a key after a table belongs to that table).
 home = "user-home"      # a session in ~ itself
 git = "folder-git"      # a folder with .git that no rule matches
 default = "folder"      # everything else
 
-# The session's folder has one of these files → the project's icon (wins over topic rules).
+# The folder (or one above it, up to the git root) has one of these files → the project type.
+# "*.ext" = any file or folder with that extension.
 [[project]]
 files = ["Cargo.toml"]
 icon = "rust"
@@ -21,30 +31,63 @@ files = ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle
 icon = "androidstudio"
 
 [[project]]
-files = ["package.json"]
-icon = "applications-internet"
+files = ["pubspec.yaml"]
+icon = "text-x-dart"
 
 [[project]]
 files = ["go.mod"]
 icon = "go"
 
 [[project]]
-files = ["pyproject.toml", "requirements.txt", "setup.py"]
+files = ["pyproject.toml", "requirements.txt", "setup.py", "uv.lock"]
 icon = "python"
 
-# Not a project: words in the session's title (diacritics and case ignored, WHOLE words or phrases).
-# The first rule that matches wins: specific topics above, general ones below.
+[[project]]
+files = ["pom.xml"]
+icon = "java"
+
+[[project]]
+files = ["CMakeLists.txt"]
+icon = "cmake"
+
+[[project]]
+files = ["Gemfile"]
+icon = "text-x-ruby"
+
+[[project]]
+files = ["composer.json"]
+icon = "application-x-php"
+
+[[project]]
+files = ["flake.nix", "default.nix"]
+icon = "nix-snowflake"
+
+[[project]]
+files = ["package.json"]
+icon = "applications-internet"
+
+[[project]]
+files = ["Dockerfile", "docker-compose.yml", "compose.yaml"]
+icon = "docker-desktop"
+
+# Words in the session's title, or in its folder's name (diacritics and case ignored, WHOLE words or phrases;
+# "TVRound11" also reads as "tv round 11"). The first rule that matches wins: specific topics above, general below.
+# general = true: a broad topic that a project type or a specific word in the folder's name beats.
 [[topic]]
 words = ["pdf"]
 icon = "application-pdf"
 
 [[topic]]
-words = ["bluetooth", "ble", "nhip tim"]
+words = ["bluetooth", "ble", "nhip tim", "heart rate", "heartrate"]
 icon = "bluetooth"
 
 [[topic]]
 words = ["netflix", "drm"]
 icon = "netflix"
+
+[[topic]]
+words = ["tv", "tvroku", "roku", "tivi", "iptv", "android tv", "chromecast", "screen mirroring"]
+icon = "freetuxtv"
 
 [[topic]]
 words = ["zed"]
@@ -55,7 +98,7 @@ words = ["vscode", "vs code", "visual studio"]
 icon = "visual-studio-code"
 
 [[topic]]
-words = ["font"]
+words = ["font", "fonts"]
 icon = "preferences-desktop-font"
 
 [[topic]]
@@ -63,12 +106,16 @@ words = ["con tro", "cursor"]
 icon = "preferences-desktop-cursors"
 
 [[topic]]
-words = ["theme", "icon", "giao dien", "papirus", "stylus"]
+words = ["theme", "icon", "icons", "giao dien", "papirus", "stylus", "userstyle"]
 icon = "preferences-desktop-theme"
 
 [[topic]]
 words = ["ban phim", "keyboard", "fcitx", "go tieng viet"]
 icon = "preferences-desktop-keyboard-shortcuts"
+
+[[topic]]
+words = ["chup man hinh", "screenshot", "screenshots"]
+icon = "applets-screenshooter"
 
 [[topic]]
 words = ["man hinh", "monitor", "display"]
@@ -79,11 +126,27 @@ words = ["am thanh", "audio", "loa", "tai nghe", "easyeffects"]
 icon = "preferences-sound"
 
 [[topic]]
-words = ["hinh nen", "wallpaper", "anh", "image", "photo"]
+words = ["play store", "google play", "play console", "aso", "store listing", "kops", "kopsall", "khonsu ops"]
+icon = "google-play"
+
+[[topic]]
+words = ["ads", "quang cao", "campaign", "admob", "funnel", "funnels", "roas", "marketing"]
+icon = "org.kde.labplot2"
+
+[[topic]]
+words = ["camera", "may anh", "chup anh"]
+icon = "camera"
+
+[[topic]]
+words = ["scan", "scanner", "camscanner", "camscaner", "dewarp", "ocr"]
+icon = "scanner"
+
+[[topic]]
+words = ["hinh nen", "wallpaper", "anh", "image", "photo", "photos"]
 icon = "multimedia-photo-viewer"
 
 [[topic]]
-words = ["video", "quay man hinh", "record"]
+words = ["video", "vid", "quay man hinh", "record", "remotion", "ffmpeg"]
 icon = "simplescreenrecorder"
 
 [[topic]]
@@ -91,24 +154,44 @@ words = ["waydroid"]
 icon = "waydroid"
 
 [[topic]]
-words = ["root", "magisk", "pixel", "xiaomi", "samsung", "galaxy", "infinix", "vivo", "dien thoai", "phone", "ota", "adb", "ung dung khong su dung"]
+words = ["kde", "plasma", "kwin"]
+icon = "kde"
+
+[[topic]]
+words = ["docker", "container", "podman"]
+icon = "docker-desktop"
+
+[[topic]]
+words = ["root", "magisk", "pixel", "xiaomi", "redmi", "samsung", "galaxy", "huawei", "infinix", "vivo", "oppo", "iphone", "ios", "dien thoai", "phone", "ota", "adb", "ung dung khong su dung"]
 icon = "smartphone"
 
 [[topic]]
-words = ["apk", "jadx", "dich nguoc", "android"]
+words = ["apk", "jadx", "smali", "dich nguoc", "android"]
 icon = "android-sdk"
 
 [[topic]]
-words = ["github", "repo"]
-icon = "github"
-
-[[topic]]
-words = ["gitlab", "merge request", "mr", "nhanh", "branch", "commit", "push"]
-icon = "git"
-
-[[topic]]
-words = ["asana", "task"]
+words = ["asana"]
 icon = "office-calendar"
+
+[[topic]]
+words = ["lich thi", "lich hoc", "lich hen", "lich lam viec", "thoi khoa bieu", "calendar", "schedule"]
+icon = "calendar"
+
+[[topic]]
+words = ["mon hoc", "bai tap", "bai giang", "giao trinh", "on thi", "hoc ky", "lecture", "course"]
+icon = "applications-education"
+
+[[topic]]
+words = ["toan hoc", "math", "lean", "riemann", "logic so", "dai so", "giai tich", "xac suat"]
+icon = "applications-education-mathematics"
+
+[[topic]]
+words = ["sketchup", "sketchin", "sketup", "3d", "cad"]
+icon = "applications-engineering"
+
+[[topic]]
+words = ["game", "games", "tro choi", "godot"]
+icon = "applications-games"
 
 [[topic]]
 words = ["slack"]
@@ -127,56 +210,103 @@ words = ["mail", "email"]
 icon = "internet-mail"
 
 [[topic]]
-words = ["docker"]
-icon = "docker-desktop"
+words = ["llm", "local llm", "airllm", "deepseek", "ollama", "qwen", "gemma", "lora", "fine tune", "finetune", "mlx", "comfyui", "stable diffusion", "hallucination", "tool call"]
+icon = "applications-science"
 
 [[topic]]
-words = ["vpn", "tailscale", "mang", "network", "wifi", "ipv6", "fortigate", "ssh", "vlan"]
+words = ["vpn", "tailscale", "cloudflare", "mang", "network", "wifi", "ipv6", "fortigate", "ssh", "vlan", "dns"]
 icon = "preferences-system-network"
 
 [[topic]]
-words = ["bao mat", "security", "pentest", "keybox", "dexguard", "protect", "keystore"]
+words = ["bao mat", "security", "pentest", "keybox", "dexguard", "protect", "keystore", "iguardx", "packer", "kpacker", "kpackerengine", "obfuscate"]
 icon = "security-high"
 
 [[topic]]
-words = ["du lieu", "data", "csv", "database", "sql", "duckdb", "dataset"]
-icon = "network-server-database"
+words = ["password", "mat khau", "keepass", "bitwarden"]
+icon = "password"
+
+[[topic]]
+words = ["don o dia", "o dia", "dung luong", "disk", "storage"]
+icon = "disk-manager"
+
+[[topic]]
+words = ["toi uu", "optimize", "optimizer", "go app"]
+icon = "com.github.hannesschulze.optimizer"
 
 [[topic]]
 words = ["office", "docx", "word", "excel", "craft", "libreoffice", "hwp"]
 icon = "libreoffice-writer"
 
 [[topic]]
+words = ["file manager", "filemanager", "finder"]
+icon = "system-file-manager"
+
+[[topic]]
+words = ["terminal", "term", "konsole", "fish", "shell", "tmux", "ghostty"]
+icon = "utilities-terminal"
+
+[[topic]]
+words = ["tre", "distro", "linux distro", "wayland", "compositor"]
+icon = "preferences-desktop"
+
+[[topic]]
+words = ["mac mini", "macmini", "macbook", "imac", "laptop", "may tinh", "pc"]
+icon = "computer"
+
+[[topic]]
+words = ["brave", "trinh duyet"]
+icon = "brave-browser"
+
+# General topics: a project type or a specific word in the folder's name beats them.
+[[topic]]
+words = ["github", "repo"]
+icon = "github"
+general = true
+
+[[topic]]
+words = ["gitlab", "merge request", "pull request", "mr", "nhanh", "branch", "commit", "push", "keo code"]
+icon = "git"
+general = true
+
+[[topic]]
+words = ["task", "tasks"]
+icon = "office-calendar"
+general = true
+
+[[topic]]
+words = ["du lieu", "data", "csv", "database", "sql", "duckdb", "dataset"]
+icon = "network-server-database"
+general = true
+
+[[topic]]
 words = ["markdown", "tai lieu", "docs"]
 icon = "text-x-markdown"
+general = true
 
 [[topic]]
 words = ["rust"]
 icon = "rust"
+general = true
 
 [[topic]]
 words = ["kotlin", "kmp"]
 icon = "text-x-kotlin"
+general = true
 
 [[topic]]
 words = ["python"]
 icon = "python"
+general = true
 
 [[topic]]
-words = ["web", "browser", "brave", "trinh duyet"]
-icon = "brave-browser"
+words = ["web", "browser", "website"]
+icon = "applications-internet"
+general = true
 
 [[topic]]
-words = ["terminal", "konsole", "fish", "shell"]
-icon = "utilities-terminal"
-
-[[topic]]
-words = ["file manager"]
-icon = "system-file-manager"
-
-[[topic]]
-words = ["claude", "token", "agent", "skill", "mcp", "caveman", "rtk", "prompt"]
+words = ["claude", "token", "agent", "skill", "mcp", "caveman", "rtk", "prompt", "workflow"]
 icon = "applications-development"
+general = true
 
 # Nothing matched: by where the folder is (path from ~), the [[place]] rules below and the 3 keys at the top.
 # prefix = that folder or one inside it; contains = the path contains this text.

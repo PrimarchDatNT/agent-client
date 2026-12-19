@@ -10,7 +10,8 @@ tools that ran. The raw ACP traffic is there too.
 ![agent-client: the session and its API calls on the left, the chat, one call opened on the right](docs/screenshot.png)
 
 - **Left, the tree:** the sessions, the selected one as a card (model, effort, context use, last turn's tokens),
-  the agent's past sessions, then the selected one's model API calls turn by turn, then its protocol traffic. A click on a section's
+  the agent's past sessions, then the selected one's model API calls turn by turn (the newest turn first, its
+  calls in order; "N earlier calls" reveals 10 more), then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
   whole tree. Under the sessions, **HISTORY** lists the agent's other sessions, newest first (ACP
   `session/list`, asked again after turns and by Refresh): a click opens one again with its whole conversation
@@ -26,17 +27,21 @@ The look (palette, fonts, tree) is the one of [claude-sessions](https://github.c
 Google Sans Medium for the interface and RobotoMono Nerd Font Medium for code when installed, the system fonts
 otherwise. The chat looks like a terminal: the "Materia Manjaro" profile (`#282828` behind `#EDF0F5`, its 16
 colors, the ones Claude Code's Dark Green theme prints with) and RobotoMono Nerd Font Propo Medium at 16. Its
-background and text are claude-sessions' terminal ones when its `~/.config/claude-sessions/terminal.toml` sets
-them (`background`, `foreground`; read, never written, and followed within 2 s when saved), and the prompt box has
-a `#41c77c` border. GPUI on Linux draws a variable font at its default weight, so there the
+background, text and size are claude-sessions' terminal ones when its `~/.config/claude-sessions/terminal.toml`
+sets them (`background`, `foreground`, `font-size`; read, never written, and followed within 2 s when saved; a
+bad value or an unknown key keeps the look as it was and says why in the status bar), and the prompt box has a
+`#41c77c` border. GPUI on Linux draws a variable font at its default weight, so there the
 static instances come first: install them as the family "Google Sans Static" (e.g.
 `~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf`). While the agent works, a braille spinner
 (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on.
 
-Icons are Papirus, from the installed theme (Papirus-Dark first). The session's is picked by claude-sessions'
-rules: the project type of its folder, then words of its title (or first prompt), then the folder's place. The
-client reads `~/.config/claude-sessions/icons.toml` when it exists (never writes it, reloads it when saved), and
-the same defaults otherwise (`src/icons.toml`). The folder is looked at on the agent's machine, over its ssh when
+Icons are Papirus, from the installed theme (Papirus-Dark first). The session's is picked as claude-sessions
+picks its own: every clue is a candidate and the strongest wins: a topic word in the title (or first prompt), an
+installed app's name in it, an icon pinned in claude-sessions on another session of the same project, a word in
+the folder's name, the project type (a marker file up to the git root), general topics, then the folder's place.
+The client reads `~/.config/claude-sessions/icons.toml` and claude-sessions' pins when they exist (never writes
+them, reloads them when saved; an error in the rules keeps the ones before and shows in the status bar), and the
+same defaults otherwise (`src/icons.toml`). The folders are looked at on the agent's machine, over its ssh when
 remote. An API call shows its tool's icon (terminal, file, web…), the answer a chat icon, a failed call an error
 icon, and a dot marks a call one of whose tools failed. Without Papirus the glyph icons stay.
 

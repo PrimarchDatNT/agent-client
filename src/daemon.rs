@@ -232,7 +232,7 @@ impl Inner {
             _ => {}
         }
         let seq = s.log.len() as u64 + 1;
-        let l = line(&FromService::Event { sid: sid.to_string(), seq, at, ev });
+        let l = line(&FromService::Event { sid: sid.to_string(), seq, at, ev: Box::new(ev) });
         s.log.push(l.clone());
         for w in &s.watchers {
             if let Some(tx) = self.clients.get(w) {
@@ -630,7 +630,7 @@ mod tests {
         let events: Vec<(u64, Event)> = lines
             .iter()
             .filter_map(|l| match serde_json::from_str::<FromService>(l).unwrap() {
-                FromService::Event { seq, ev, .. } => Some((seq, ev)),
+                FromService::Event { seq, ev, .. } => Some((seq, *ev)),
                 _ => None,
             })
             .collect();

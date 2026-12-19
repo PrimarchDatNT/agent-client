@@ -105,13 +105,15 @@ impl Hub {
             }
         })
         .detach();
-        // the chat's background and text follow claude-sessions' terminal.toml when it is saved
+        // the chat's look follows claude-sessions' terminal.toml when it is saved, the session icons its icons.toml
+        // and pins
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let hub_gone = this
                     .update(cx, |_, cx| {
-                        if reload_terminal(cx) {
+                        let look = reload_terminal(cx);
+                        if crate::icons::reload(cx) | look {
                             cx.refresh_windows();
                         }
                     })
@@ -299,7 +301,7 @@ impl Hub {
             Incoming::Msg(FromService::Event { sid, seq, at, ev }) => {
                 // the agent's sessions, for the tree's HISTORY: listed again once a session opens and after its
                 // turns (now and then), through that session's connection
-                match &ev {
+                match &*ev {
                     crate::acp::Event::Past { list, error } => {
                         self.past = Some(list.clone());
                         self.past_error = error.clone();
@@ -312,7 +314,7 @@ impl Hub {
                     _ => {}
                 }
                 if let Some(v) = self.views.get(&sid) {
-                    v.update(cx, |v, cx| v.on_logged(seq, at, ev, cx));
+                    v.update(cx, |v, cx| v.on_logged(seq, at, *ev, cx));
                 }
             }
             Incoming::Msg(FromService::Err { msg }) => eprintln!("agent-client: the service says: {msg}"),
@@ -364,7 +366,7 @@ impl Render for Hub {
                 self.send(ToService::Attach { sid: sid.clone(), from: 1 });
             }
             if let Some(view) = self.views.get(&sid).cloned() {
-                view.update(cx, |v, _| v.set_place(self.place(&v.cwd().to_string())));
+                view.update(cx, |v, _| v.set_place(self.place(v.cwd())));
                 return div().size_full().child(view).into_any_element();
             }
         }
@@ -445,10 +447,10 @@ fn connection(target: Target, events: async_channel::Sender<Incoming>) {
             }
         };
         // a line of another build that doesn't parse is skipped
-        if let Ok(msg) = serde_json::from_str::<FromService>(&l) {
-            if events.send_blocking(Incoming::Msg(msg)).is_err() {
-                break;
-            }
+        if let Ok(msg) = serde_json::from_str::<FromService>(&l)
+            && events.send_blocking(Incoming::Msg(msg)).is_err()
+        {
+            break;
         }
     }
     if let Some(mut child) = child {

@@ -61,7 +61,8 @@ pub enum FromService {
     /// every session the service holds, sent after Hello and whenever one changes
     Sessions { list: Vec<SessionInfo> },
     /// `at`: when the service logged it, in ms since the epoch
-    Event { sid: String, seq: u64, at: u64, ev: Event },
+    /// (boxed: the other messages are small; on the wire it is the event itself)
+    Event { sid: String, seq: u64, at: u64, ev: Box<Event> },
     /// the session this connection's `New` opened
     Opened { sid: String },
     Err { msg: String },
