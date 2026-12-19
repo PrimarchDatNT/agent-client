@@ -81,6 +81,10 @@ pub struct Hub {
     folders: HashMap<String, Option<Arc<Folder>>>,
     /// a New sent from here: its Opened selects the session
     asked_new: bool,
+    /// The past session whose New is on its way (`open_past`), and the sessions past ones were opened as: a
+    /// second click while it loads (seconds, on another machine) selects it instead of opening it again.
+    past_pending: Option<String>,
+    past_sids: HashMap<String, String>,
     /// the first list came: a service with no session got one then
     listed: bool,
     /// this window's binary, as started: a new build put there offers a restart
@@ -103,6 +107,10 @@ pub struct Hub {
     pub folder_rows: Option<(String, String, Vec<Suggestion>, bool)>,
     /// the machine and input the last rows were asked for
     folders_asked: (String, String),
+    /// The new-session dialog's Start pressed before the service said whether its folder is one (an input method
+    /// still composing sends no change, or the answer is on its way): machine, folder, agent, the view whose
+    /// dialog it is; started when the answer says it is a folder.
+    pub start_when: Option<(String, String, String, gpui::WeakEntity<ChatView>)>,
     /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
     pub history_folded: bool,
     pub history_all: bool,
@@ -236,6 +244,8 @@ impl Hub {
             drafts: HashMap::new(),
             folders: HashMap::new(),
             asked_new: false,
+            past_pending: None,
+            past_sids: HashMap::new(),
             listed: false,
             exe,
             new_build: false,
@@ -247,6 +257,7 @@ impl Hub {
             agents: vec![],
             folder_rows: None,
             folders_asked: Default::default(),
+            start_when: None,
             history_folded: false,
             history_all: false,
         }
@@ -271,6 +282,12 @@ impl Hub {
         }
     }
 
+    /// For screenshots: the view shown.
+    #[cfg(feature = "shot")]
+    pub fn selected_view(&self) -> Option<Entity<ChatView>> {
+        self.selected.as_ref().and_then(|s| self.views.get(s).cloned())
+    }
+
     /// For screenshots: a hub with these sessions and folders, connected to nothing, showing `view` as `selected`.
     #[cfg(feature = "shot")]
     pub fn offline(host: &str, sessions: Vec<SessionInfo>, folders: Vec<(String, String, Folder)>, selected: &str, view: Entity<ChatView>) -> Self {
@@ -291,6 +308,8 @@ impl Hub {
             drafts: HashMap::new(),
             folders: folders.into_iter().map(|(machine, cwd, f)| (folder_key(&machine, &cwd), Some(Arc::new(f)))).collect(),
             asked_new: false,
+            past_pending: None,
+            past_sids: HashMap::new(),
             listed: true,
             exe: None,
             new_build: std::env::var_os("SHOT_NEW_BUILD").is_some(),
@@ -301,6 +320,7 @@ impl Hub {
             agents: vec![],
             folder_rows: None,
             folders_asked: Default::default(),
+            start_when: None,
             deleting: Default::default(),
             history_folded: false,
             history_all: false,
@@ -350,6 +370,8 @@ impl Hub {
     pub fn start(&mut self, machine: &str, agent_id: &str, cwd: &str, cx: &mut Context<Self>) {
         let agent = self.agents_of(machine).into_iter().find(|d| d.id == agent_id).map_or_else(|| self.own_agent(), |d| d.command);
         // a service before v5 knows no `~`: the home, when a listed folder told it
+        // a new session, not a past one
+        self.past_pending = None;
         let mut cwd = cwd.trim().to_string();
         if self.service_version < 5
             && let Some(home) = self.folders.values().flatten().map(|f| f.home.clone()).find(|h| !h.is_empty())
@@ -396,10 +418,16 @@ impl Hub {
     /// the one open already is selected instead.
     pub fn open_past(&mut self, key: &str, past: &PastSession, cx: &mut Context<Self>) {
         let open = |i: &SessionInfo| i.status != Status::Closed && !i.acp.is_empty() && crate::agents::Kind::of(&i.kind).same_session(&past.id, &i.acp);
-        if let Some(sid) = self.sessions.iter().find(|i| open(i)).map(|i| i.sid.clone()) {
+        let loading = self.past_sids.get(&past.id).filter(|sid| self.sessions.iter().any(|i| &i.sid == *sid && i.status != Status::Closed)).cloned();
+        if let Some(sid) = self.sessions.iter().find(|i| open(i)).map(|i| i.sid.clone()).or(loading) {
             self.select(&sid, cx);
             return;
         }
+        // asked a moment ago: not opened yet
+        if self.asked_new && self.past_pending.as_deref() == Some(past.id.as_str()) {
+            return;
+        }
+        self.past_pending = Some(past.id.clone());
         let (agent, id, machine) = self.past.get(key).map_or_else(|| (self.own_agent(), String::new(), self.machine.clone()), |p| (p.command.clone(), p.agent_id.clone(), p.machine.clone()));
         self.asked_new = true;
         self.send(ToService::New { agent, cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone(), id, machine });
@@ -550,6 +578,9 @@ impl Hub {
             }
             Incoming::Msg(FromService::Opened { sid }) => {
                 if std::mem::take(&mut self.asked_new) {
+                    if let Some(id) = self.past_pending.take() {
+                        self.past_sids.insert(id, sid.clone());
+                    }
                     self.selected = Some(sid);
                 }
             }
@@ -610,7 +641,16 @@ impl Hub {
             Incoming::Msg(FromService::Folders { input, list, dir, machine }) => {
                 // rows for what is in the field now, not for what was typed before it
                 if (&machine, &input) == (&self.folders_asked.0, &self.folders_asked.1) {
+                    let waiting = self.start_when.take_if(|(m, folder, ..)| *m == machine && folder.trim() == input.trim());
                     self.folder_rows = Some((machine, input, list, dir));
+                    // Start was pressed for it: the session starts, the dialog (still open on it) goes
+                    if let Some((m, folder, agent, view)) = waiting
+                        && dir
+                        && let Some(view) = view.upgrade().filter(|v| v.read(cx).new_open_on(&m))
+                    {
+                        self.start(&m, &agent, &folder, cx);
+                        view.update(cx, |v, cx| v.close_new(cx));
+                    }
                 }
             }
             Incoming::Msg(FromService::Listing { machine, dir, folder }) => {
@@ -621,6 +661,7 @@ impl Hub {
                 // a New it couldn't send (its machine is down) gets no Opened
                 if msg.contains("wasn't opened") {
                     self.asked_new = false;
+                    self.past_pending = None;
                 }
             }
         }

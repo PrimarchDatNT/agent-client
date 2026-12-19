@@ -47,6 +47,7 @@ pub fn run(out: &Path, replay: Option<&Path>) {
                     _ => vec!["hermes-acp".into()],
                 };
                 let hub = cx.new(|cx| crate::hub::Hub::new(agent, host, vec![], cwd, cx));
+                LIVE_HUB.with(|h| *h.borrow_mut() = Some(hub.clone()));
                 return cx.new(|cx| Root::new(hub, window, cx));
             }
             if std::env::var_os("SHOT_SESSIONS").is_some() {
@@ -69,8 +70,18 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     let secs = |var, default| std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
     let live_mode = std::env::var_os("SHOT_LIVE").is_some();
     live(&mut cx, win.into(), if live_mode { secs("SHOT_WAIT", 5.) } else { 0.2 });
-    for at in std::env::var("SHOT_CLICK").unwrap_or_default().split(';').filter_map(point) {
-        click(&mut cx, win.into(), at);
+    // a step `mark:TEXT` puts TEXT in the new-session dialog's folder field as an input method composing it does
+    for step in std::env::var("SHOT_CLICK").unwrap_or_default().split(';') {
+        if let Some(text) = step.strip_prefix("mark:") {
+            let view = LIVE_HUB.with(|h| h.borrow().as_ref().and_then(|h| cx.read_entity(h, |h, _| h.selected_view())));
+            if let Some(view) = view {
+                let _ = cx.update_window(win.into(), |_, window, cx| view.update(cx, |v, cx| v.mark_folder_for_shot(text, window, cx)));
+            }
+        } else if let Some(at) = point(step) {
+            click(&mut cx, win.into(), at);
+        } else {
+            continue;
+        }
         live(&mut cx, win.into(), secs("SHOT_AFTER", if live_mode { 3. } else { 0.2 }));
     }
     // SHOT_HOVER=X,Y: the pointer left there (no click), for what shows on hover
@@ -104,6 +115,11 @@ fn live(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, secs: f64
             window.draw(cx).clear(cx);
         });
     }
+}
+
+thread_local! {
+    /// SHOT_LIVE's hub, for steps that act on its view.
+    static LIVE_HUB: std::cell::RefCell<Option<gpui::Entity<crate::hub::Hub>>> = const { std::cell::RefCell::new(None) };
 }
 
 fn point(s: &str) -> Option<gpui::Point<gpui::Pixels>> {

@@ -175,6 +175,8 @@ pub struct ChatView {
     folder: Option<crate::icons::Folder>,
     session: String,
     turn_started: Option<Instant>,
+    /// Stop was pressed in this turn: the agent is told, the turn not ended yet.
+    stopping: bool,
     started: Instant,
     _subs: Vec<Subscription>,
 }
@@ -269,6 +271,7 @@ impl ChatView {
             folder: None,
             session: String::new(),
             turn_started: None,
+            stopping: false,
             started: Instant::now(),
             _subs: vec![],
         };
@@ -375,6 +378,17 @@ impl ChatView {
         cx.notify();
     }
 
+    /// For screenshots: `text` in the new-session dialog's folder field as an input method still composing puts it
+    /// (marked: no change is said).
+    #[cfg(feature = "shot")]
+    pub fn mark_folder_for_shot(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use gpui::EntityInputHandler;
+        self.new_folder.update(cx, |s, cx| {
+            let all = 0..s.value().encode_utf16().count();
+            s.replace_and_mark_text_in_range(Some(all), text, None, window, cx);
+        });
+    }
+
     /// For screenshots: the new-session dialog open on `agent`, with `folder` typed (the hub has its rows).
     #[cfg(feature = "shot")]
     pub fn show_new_for_shot(&mut self, machine: &str, agent: &str, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -395,16 +409,40 @@ impl ChatView {
             Some(f) => f,
             None => {
                 let machine = &self.new_machine;
-                let ok = hub.read(cx).folder_rows.as_ref().is_some_and(|(m, input, _, dir)| m == machine && input.trim() == typed && *dir);
-                if !ok {
-                    return;
+                let known = hub.read(cx).folder_rows.as_ref().filter(|(m, input, _, _)| m == machine && input.trim() == typed).map(|(.., dir)| *dir);
+                match known {
+                    Some(true) => typed,
+                    // the dialog says there is no such folder
+                    Some(false) => return,
+                    // not known yet: an input method still composing said nothing of it, or the answer is on its
+                    // way. Asked now; the hub starts the session when the answer says it is a folder
+                    None if !typed.is_empty() => {
+                        let (machine, agent, me) = (self.new_machine.clone(), self.new_agent.clone(), cx.entity().downgrade());
+                        hub.update(cx, |h, cx| {
+                            h.ask_folders(&machine, &typed, cx);
+                            h.start_when = Some((machine, typed, agent, me));
+                        });
+                        cx.notify();
+                        return;
+                    }
+                    None => return,
                 }
-                typed
             }
         };
         self.new_open = false;
         let (machine, agent) = (self.new_machine.clone(), self.new_agent.clone());
         hub.update(cx, |h, cx| h.start(&machine, &agent, &folder, cx));
+        cx.notify();
+    }
+
+    /// The new-session dialog is open, on `machine`.
+    pub fn new_open_on(&self, machine: &str) -> bool {
+        self.new_open && self.new_machine == machine
+    }
+
+    /// The new-session dialog closed: its session was started.
+    pub fn close_new(&mut self, cx: &mut Context<Self>) {
+        self.new_open = false;
         cx.notify();
     }
 
@@ -461,6 +499,8 @@ impl ChatView {
     fn stop(&mut self, cx: &mut Context<Self>) {
         if self.state == State::Running {
             self.tell(ToService::Cancel { sid: self.sid.clone() }, cx);
+            // the agent can take seconds to stop (Hermes on a busy machine: ~4 s): the click shows until then
+            self.stopping = true;
         }
         cx.notify();
     }
@@ -557,6 +597,7 @@ impl ChatView {
                 let c = self.thread.push(Entry::User(text));
                 self.changed(c);
                 self.state = State::Running;
+                self.stopping = false;
                 // the turn's clock starts when the service sent the prompt, also for a window opened later
                 let ago = Duration::from_millis(now_ms().saturating_sub(at));
                 self.turn_started = Instant::now().checked_sub(ago).or(Some(Instant::now()));
@@ -579,6 +620,7 @@ impl ChatView {
             Event::TurnEnded(why) => {
                 self.state = State::Ready;
                 self.turn_started = None;
+                self.stopping = false;
                 if why != "EndTurn" {
                     let c = self.thread.push(Entry::Notice(format!("turn ended: {why}")));
                     self.changed(c);
@@ -1051,7 +1093,7 @@ impl ChatView {
         }
         let mut buttons = h_flex().gap(px(5.)).flex_wrap();
         if self.state == State::Running {
-            buttons = buttons.child(button("stop", "Stop", DANGER, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))));
+            buttons = buttons.child(button("stop", if self.stopping { "Stopping…" } else { "Stop" }, DANGER, true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.stop(cx))));
         }
         if !self.session.is_empty() {
             let id = self.session.clone();
@@ -1571,16 +1613,19 @@ impl ChatView {
     fn new_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(hub) = self.hub_entity() else { return div().into_any_element() };
         let machine = self.new_machine.clone();
-        let (agents, rows, old, host, machines) = {
+        let (agents, rows, old, host, machines, waiting) = {
             let h = hub.read(cx);
-            (h.agents_of(&machine), h.folder_rows.clone(), h.service_version < 5, h.host.clone(), h.machines.clone())
+            (h.agents_of(&machine), h.folder_rows.clone(), h.service_version < 5, h.host.clone(), h.machines.clone(), h.start_when.clone())
         };
         let reached = machines.iter().find(|m| m.name == machine).cloned();
         let typed = self.new_folder.read(cx).value().trim().to_string();
         // rows for what is in the field now, on the machine picked
         let fresh = rows.filter(|(m, input, _, _)| *m == machine && input.trim() == typed).map(|(_, input, list, dir)| (input, list, dir));
         let up = reached.as_ref().is_none_or(|m| m.state == crate::proto::Link::Up);
-        let can_start = up && fresh.as_ref().is_some_and(|(_, _, dir)| *dir);
+        // Start pressed, the folder being asked
+        let checking = waiting.is_some_and(|(m, folder, ..)| m == machine && folder == typed);
+        // a folder not known yet is asked when Start is pressed (`start_new`)
+        let can_start = up && !typed.is_empty() && !checking && !fresh.as_ref().is_some_and(|(_, _, dir)| !*dir);
         let chip = |id: SharedString, label: String, on: bool| {
             div()
                 .id(id)
@@ -1670,6 +1715,8 @@ impl ChatView {
         } else if let Some(m) = reached.as_ref().filter(|m| m.state != crate::proto::Link::Up) {
             let why = if m.why.is_empty() { "connecting".to_string() } else { m.why.clone() };
             notes = notes.child(note(format!("{} can't be reached now ({why}).", m.name), WAIT));
+        } else if checking {
+            notes = notes.child(note(format!("Checking {typed} on {}…", if machine.is_empty() { &host } else { &machine }), FG_DIM));
         } else if !typed.is_empty() && fresh.as_ref().is_some_and(|(_, _, dir)| !dir) {
             notes = notes.child(note(format!("No folder {typed} on {}.", if machine.is_empty() { &host } else { &machine }), WAIT));
         }
@@ -2099,6 +2146,7 @@ impl ChatView {
         let (label, color) = match self.state {
             State::Starting => ("starting".to_string(), WAIT),
             State::Ready => ("ready".to_string(), ACCENT),
+            State::Running if self.stopping => (format!("stopping · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), WAIT),
             State::Running => (format!("working · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), ACCENT),
             State::Closed => ("closed".to_string(), DANGER),
         };
