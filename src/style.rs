@@ -178,9 +178,10 @@ pub fn terminal_error(cx: &App) -> Option<String> {
 pub const TERM_BRIGHT: u32 = 0xfbfcfc;
 /// bright black (8): secondary text, tool results
 pub const TERM_DIM: u32 = 0x7f8c8d;
-/// green (2 and 10, and blue 4 and 12 in this profile): success, inline code
+/// green (2 and 10, and blue 4 and 12 in this profile): success, inline code, and what is still going on (the
+/// spinners, "Working…", "Running…")
 pub const TERM_GREEN: u32 = 0x41c77c;
-/// bright red (9): errors, and Claude's own color (the spinner)
+/// bright red (9): errors
 pub const TERM_RED: u32 = 0xe7564b;
 /// bright yellow (11): waiting, warnings
 pub const TERM_YELLOW: u32 = 0xf99948;

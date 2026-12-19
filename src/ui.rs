@@ -1199,7 +1199,7 @@ impl ChatView {
             col = col.child(note(error, DANGER));
         }
         if !past {
-            return col.child(note(if self.state == State::Closed { "Open a session (+) to list them.".into() } else { "Asking Hermes…".into() }, FG_DIM));
+            return col.child(note(if self.state == State::Closed { "Open a session (+) to list them.".into() } else { "Asking Hermes…".into() }, if self.state == State::Closed { FG_DIM } else { ACCENT }));
         }
         if n == 0 {
             return col.child(note("None besides the open ones.".into(), FG_DIM));
@@ -1410,7 +1410,7 @@ impl ChatView {
         // the Papirus icon of its tool (or the answer, or an error), a dot when one of its tools failed
         let tool_failed = s.runs.iter().any(|r| r.ok == Some(false));
         let icon = match (s.state, crate::icons::image(call_icon(&s), cx)) {
-            (CallState::Waiting, _) => icon_frame(spinner_el(self.spinner(), 3., WAIT), WAIT, 26.),
+            (CallState::Waiting, _) => icon_frame(spinner_el(self.spinner(), 3., ACCENT), ACCENT, 26.),
             (_, Some(i)) => papirus(i, 26.).relative().when(tool_failed && s.state == CallState::Done, |d| {
                 d.child(div().absolute().right(px(-3.)).bottom(px(-3.)).size(px(10.)).rounded_full().bg(c(WAIT)).border_2().border_color(c(BG_SIDE)))
             }),
@@ -1479,8 +1479,8 @@ impl ChatView {
                         .pb(px(8.))
                         .gap(px(10.))
                         .text_size(px(term_size()))
-                        .text_color(c(TERM_RED))
-                        .child(spinner_el(frame, 3.5, TERM_RED))
+                        .text_color(c(TERM_GREEN))
+                        .child(spinner_el(frame, 3.5, TERM_GREEN))
                         .child(format!("Working… ({secs}s · esc to interrupt)")),
                 )
             })
@@ -2238,7 +2238,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
             let mark = match tool.status {
                 ToolCallStatus::Completed => div().text_color(c(TERM_GREEN)).child("●"),
                 ToolCallStatus::Failed => div().text_color(c(TERM_RED)).child("●"),
-                _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3.5, TERM_RED)),
+                _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3.5, TERM_GREEN)),
             };
             let (name, arg) = tool_head(&tool);
             let output = tidy(&tool.output);
@@ -2273,7 +2273,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                         .cursor_pointer()
                         .on_click(toggle)
                         .child(div().w(px(32.)).flex_none().text_color(c(TERM_DIM)).child("⎿"))
-                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(TERM_DIM)).child(out_text)),
+                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(if running && output.is_empty() { TERM_GREEN } else { TERM_DIM })).child(out_text)),
                 ))
                 .into_any_element()
         }

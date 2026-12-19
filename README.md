@@ -35,7 +35,8 @@ bad value or an unknown key keeps the look as it was and says why in the status 
 `#41c77c` border. GPUI on Linux draws a variable font at its default weight, so there the
 static instances come first: install them as the family "Google Sans Static" (e.g.
 `~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf`). While the agent works, a braille spinner
-(`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on.
+(`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`, 80 ms a frame) turns beside "Working…", on running tools and on the API call being waited on, in
+green as the text that says something is still going on.
 
 Icons are Papirus, from the installed theme (Papirus-Dark first). The session's is picked as claude-sessions
 picks its own: every clue is a candidate and the strongest wins: a topic word in the title (or first prompt), an
