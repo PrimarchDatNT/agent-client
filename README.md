@@ -247,23 +247,24 @@ agent-client [--host HOST] [--agent ID] [--cwd DIR] [-- AGENT COMMAND...]
 ```
 
 New sessions run on HOST (default: this machine), with the agent its service lists as ID (`hermes`, `claude`,
-`openclaw`), else AGENT COMMAND, else that service's first agent. On HOST the first session opens in the home
-there unless `--cwd` says where. The form of earlier versions still works, and reads as `--host myhost --
+`openclaw`), else AGENT COMMAND, else that service's first agent. On HOST new sessions open in the home there
+unless `--cwd` says where. The form of earlier versions still works, and reads as `--host myhost --
 hermes-acp` reached with that ssh prefix:
 
 ```sh
 agent-client --cwd /srv/project -- ssh -T myhost hermes-acp
 ```
 
-The window opens the most recent session of its machine, or one in DIR when none runs there. `+` opens another,
-on any machine, of any of its agents.
+The window shows the most recent session of its machine (else of any machine); opening it starts no session.
+With none at all it says "No session open." beside a New session button, which starts one in DIR. `+` opens
+another, on any machine, of any of its agents.
 
 Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 
 | Option | What it does |
 | --- | --- |
 | `--host HOST` | new sessions run on HOST, which the service reaches over ssh (see Machines) |
-| `--cwd DIR` | the first session's working directory, on the agent's machine |
+| `--cwd DIR` | new sessions' working directory, on the agent's machine |
 | `--agent ID` | new sessions run this agent of the service's (`hermes`, `claude`, `openclaw`, or an id from `agents.toml`) |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |

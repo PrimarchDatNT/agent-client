@@ -566,18 +566,12 @@ impl Hub {
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
                 // the window's machine's sessions are in this list once it is reached: until then, nothing is
-                // picked or opened for the window
-                let first = !self.machine_listed;
+                // picked for the window. Opening the window starts no session: the most recent one shows, else
+                // "No session open." with its New session button
                 self.machine_listed |= self.machine.is_empty() || self.machine_info(&self.machine).is_some_and(|m| m.state == Link::Up);
                 if self.machine_listed && !self.selected.as_ref().is_some_and(|s| list.iter().any(|i| &i.sid == s)) {
                     let mine = list.iter().filter(|s| s.machine == self.machine).max_by_key(|s| s.last);
                     self.selected = mine.or_else(|| list.iter().max_by_key(|s| s.last)).map(|s| s.sid.clone());
-                }
-                // nothing running on the window's machine (none, or only sessions closed when its service last
-                // stopped): a new one, as when the window opens
-                let idle = list.iter().filter(|s| s.machine == self.machine).all(|s| s.status == Status::Closed);
-                if self.machine_listed && first && idle && !self.asked_new {
-                    self.new_session(cx);
                 }
                 self.listed = true;
                 for s in &list {

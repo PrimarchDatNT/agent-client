@@ -6,8 +6,9 @@
 //!       reaches the services of other machines (`machines.rs`) and passes their sessions on: `--host HOST` is
 //!       one more for it to reach (`ssh -T HOST`, or its line in `machines.toml`), and the machine of new
 //!       sessions. New sessions run the agent its service lists as ID (hermes, claude, openclaw: `agents.rs`), else
-//!       AGENT COMMAND, else that service's first agent; `+` picks any machine and any of its agents. A session
-//!       opens in DIR (on HOST: its home, unless given) when that machine has none running.
+//!       AGENT COMMAND, else that service's first agent; `+` picks any machine and any of its agents. New
+//!       sessions open in DIR (on HOST: its home, unless given). Opening the window starts none: it shows the
+//!       most recent session, else a New session button.
 //!       `-- ssh [opts] HOST CMD` (before v6 the window ran ssh itself) reads as `--host HOST -- CMD`, reached
 //!       with `ssh [opts] HOST`.
 //!   agent-client daemon                                       the agent service itself (started on demand)
