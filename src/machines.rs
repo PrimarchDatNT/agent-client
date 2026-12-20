@@ -46,6 +46,9 @@ pub struct Link {
     listings: Vec<(u64, String)>,
     /// traffic panels being filled, by its sid
     traffic: HashMap<String, Traffic>,
+    /// the connections waiting for an agent's past sessions there or for one deleted (v8), with the machine
+    /// asked of that service (empty: its own) and what
+    asks: Vec<(u64, String, Ask)>,
     /// its session list came since the link came up: the windows got the list with its sessions in it
     listed: bool,
 }
@@ -70,6 +73,7 @@ impl Link {
             folders: vec![],
             listings: vec![],
             traffic: HashMap::new(),
+            asks: vec![],
             listed: false,
         }
     }
@@ -311,6 +315,7 @@ fn down(service: &Service, name: &str, why: &str) {
     l.info.why = why.to_string();
     let (opening, folders, listings) = (std::mem::take(&mut l.opening), std::mem::take(&mut l.folders), std::mem::take(&mut l.listings));
     let traffic: Vec<(String, Traffic)> = l.traffic.drain().collect();
+    let asks = std::mem::take(&mut l.asks);
     if news {
         crate::daemon::log(&format!("machine {name}: down ({why})"));
     }
@@ -327,6 +332,9 @@ fn down(service: &Service, name: &str, why: &str) {
         for c in t.to.into_iter().chain(t.next) {
             g.send(c, &FromService::TrafficEnd { sid: format!("{name}/{sid}") });
         }
+    }
+    for (c, rest, ask) in asks {
+        g.send(c, &ask.failed(&under(name, &rest), format!("{name} can't be reached ({why})")));
     }
     if news {
         broadcast(&g);
@@ -411,6 +419,26 @@ fn from_there(g: &mut Inner, name: &str, msg: FromService) {
             l.listings = rest;
             for (c, _) in to {
                 g.send(c, &FromService::Listing { machine: name.into(), dir: dir.clone(), folder: folder.clone() });
+            }
+        }
+        FromService::PastOf { machine, id, agent, caps, list, error } => {
+            let Some(l) = g.machines.get_mut(name) else { return };
+            let asked = Ask::Past { id: id.clone(), agent: agent.clone() };
+            let (to, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut l.asks).into_iter().partition(|(_, m, a)| *m == machine && *a == asked);
+            l.asks = rest;
+            let msg = FromService::PastOf { machine: under(name, &machine), id, agent, caps, list, error };
+            for (c, ..) in to {
+                g.send(c, &msg);
+            }
+        }
+        FromService::DeletedOf { machine, id, agent, session, error } => {
+            let Some(l) = g.machines.get_mut(name) else { return };
+            let asked = Ask::Delete { id: id.clone(), agent: agent.clone(), session: session.clone() };
+            let (to, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut l.asks).into_iter().partition(|(_, m, a)| *m == machine && *a == asked);
+            l.asks = rest;
+            let msg = FromService::DeletedOf { machine: under(name, &machine), id, agent, session, error };
+            for (c, ..) in to {
+                g.send(c, &msg);
             }
         }
         FromService::Err { msg } => crate::daemon::log(&format!("machine {name} says: {msg}")),
@@ -539,6 +567,57 @@ pub fn open(g: &mut Inner, client: u64, machine: &str, msg: ToService) -> Result
     Ok(())
 }
 
+/// What a window asks of an agent on another machine with none of its sessions open (v8).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Ask {
+    /// its past sessions (`ToService::PastOf`)
+    Past { id: String, agent: Vec<String> },
+    /// one of them deleted (`ToService::DeletePastOf`)
+    Delete { id: String, agent: Vec<String>, session: String },
+}
+
+impl Ask {
+    fn message(&self, machine: &str) -> ToService {
+        match self.clone() {
+            Ask::Past { id, agent } => ToService::PastOf { machine: machine.into(), id, agent },
+            Ask::Delete { id, agent, session } => ToService::DeletePastOf { machine: machine.into(), id, agent, session },
+        }
+    }
+
+    /// Its answer when it can't be asked there: `why`.
+    fn failed(&self, machine: &str, why: String) -> FromService {
+        match self.clone() {
+            Ask::Past { id, agent } => FromService::PastOf { machine: machine.into(), id, agent, caps: Default::default(), list: vec![], error: why },
+            Ask::Delete { id, agent, session } => FromService::DeletedOf { machine: machine.into(), id, agent, session, error: why },
+        }
+    }
+}
+
+/// A machine that service names (empty: its own) as named here, through the link to `name`.
+fn under(name: &str, machine: &str) -> String {
+    if machine.is_empty() { name.to_string() } else { format!("{name}/{machine}") }
+}
+
+/// An agent's past sessions on `machine`, or one deleted there, with none of its sessions open: asked of the
+/// service there, answered to `client`. A service there before v8 can't.
+pub fn ask(g: &mut Inner, client: u64, machine: &str, ask: Ask) {
+    let (name, rest) = machine.split_once('/').unwrap_or((machine, ""));
+    let why = match g.machines.get_mut(name) {
+        None => format!("{name} isn't one of the machines reached"),
+        Some(l) if l.info.state == State::Up && l.info.version < 8 => format!("{name}'s agent service is an older build: open a session there first"),
+        Some(l) => {
+            // one ask there for every window waiting on the same thing
+            let asked = l.asks.iter().any(|(_, m, a)| m == rest && *a == ask);
+            if asked || l.send(&ask.message(rest)) {
+                l.asks.push((client, rest.to_string(), ask));
+                return;
+            }
+            format!("{name} can't be reached now")
+        }
+    };
+    g.send(client, &ask.failed(machine, why));
+}
+
 /// Folder suggestions from `machine`, answered to `client`.
 pub fn folders(g: &mut Inner, client: u64, machine: &str, input: String, recent: Vec<String>) {
     let (name, rest) = machine.split_once('/').unwrap_or((machine, ""));
@@ -614,6 +693,66 @@ mod tests {
         let c = attach_command(&v(&["env", "AGENT_CLIENT_DIR=/tmp/x"]));
         assert_eq!(&c[..2], &v(&["env", "AGENT_CLIENT_DIR=/tmp/x"]));
         assert_eq!(c.last().map(String::as_str), Some("attach"));
+    }
+
+    /// A service with two windows, and the link to "hp" up at `version`: what is sent there comes out of the
+    /// receiver.
+    fn reached(version: u32) -> (Inner, [mpsc::Receiver<Arc<str>>; 2], mpsc::Receiver<String>) {
+        let mut g = Inner::default();
+        let (c1, r1) = mpsc::channel();
+        let (c2, r2) = mpsc::channel();
+        g.clients.insert(1, crate::daemon::Client { tx: c1, version: VERSION, stats: false });
+        g.clients.insert(2, crate::daemon::Client { tx: c2, version: VERSION, stats: false });
+        let mut l = Link::new("hp", vec![]);
+        let (there, sent) = mpsc::channel();
+        l.tx = Some(there);
+        l.info.state = State::Up;
+        l.info.version = version;
+        g.machines.insert("hp".into(), l);
+        (g, [r1, r2], sent)
+    }
+
+    fn got(r: &mpsc::Receiver<Arc<str>>) -> FromService {
+        serde_json::from_str(&r.try_recv().expect("an answer")).expect("a message")
+    }
+
+    #[test]
+    fn history_is_asked_there_once_and_answered_to_each_window() {
+        let (mut g, [r1, r2], sent) = reached(8);
+        let past = Ask::Past { id: "hermes".into(), agent: vec![] };
+        ask(&mut g, 1, "hp", past.clone());
+        ask(&mut g, 2, "hp", past);
+        let asked: Vec<String> = sent.try_iter().collect();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert!(matches!(serde_json::from_str(&asked[0]).unwrap(), ToService::PastOf { machine, id, .. } if machine.is_empty() && id == "hermes"));
+        let list = vec![crate::acp::PastSession { id: "local-1".into(), ..Default::default() }];
+        from_there(&mut g, "hp", FromService::PastOf { machine: String::new(), id: "hermes".into(), agent: vec![], caps: Default::default(), list, error: String::new() });
+        for r in [&r1, &r2] {
+            assert!(matches!(got(r), FromService::PastOf { machine, list, .. } if machine == "hp" && list.len() == 1));
+        }
+        assert!(g.machines["hp"].asks.is_empty());
+        // a deletion there, answered under the machine's name here
+        ask(&mut g, 1, "hp", Ask::Delete { id: "hermes".into(), agent: vec![], session: "local-1".into() });
+        assert_eq!(sent.try_iter().count(), 1);
+        from_there(&mut g, "hp", FromService::DeletedOf { machine: String::new(), id: "hermes".into(), agent: vec![], session: "local-1".into(), error: String::new() });
+        assert!(matches!(got(&r1), FromService::DeletedOf { machine, session, error, .. } if machine == "hp" && session == "local-1" && error.is_empty()));
+        assert!(r2.try_recv().is_err());
+    }
+
+    #[test]
+    fn history_asks_that_cant_go_there_are_answered_at_once() {
+        // a service there before v8 doesn't know them
+        let (mut g, [r1, _], sent) = reached(7);
+        ask(&mut g, 1, "hp", Ask::Past { id: "hermes".into(), agent: vec![] });
+        assert!(matches!(got(&r1), FromService::PastOf { machine, error, .. } if machine == "hp" && error.contains("older build")));
+        assert_eq!(sent.try_iter().count(), 0);
+        // a machine not reached, and a link down
+        ask(&mut g, 1, "box", Ask::Past { id: "hermes".into(), agent: vec![] });
+        assert!(matches!(got(&r1), FromService::PastOf { error, .. } if error.contains("isn't one of the machines")));
+        let (mut g, [r1, _], _) = reached(8);
+        g.machines.get_mut("hp").unwrap().tx = None;
+        ask(&mut g, 1, "hp", Ask::Delete { id: "hermes".into(), agent: vec![], session: "x".into() });
+        assert!(matches!(got(&r1), FromService::DeletedOf { error, .. } if error.contains("can't be reached")));
     }
 
     #[test]

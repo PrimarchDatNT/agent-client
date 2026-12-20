@@ -122,6 +122,8 @@ pub struct Hub {
     /// the tree's HISTORY section folded, and showing all its rows rather than the latest few
     pub history_folded: bool,
     pub history_all: bool,
+    /// the window's view while no session is shown (`ChatView::home`): the tree, HISTORY, `+`
+    home: Option<Entity<ChatView>>,
 }
 
 /// One agent's past sessions as it last listed them (ACP `session/list`, logged in one of its sessions as
@@ -272,6 +274,7 @@ impl Hub {
             start_when: None,
             history_folded: false,
             history_all: false,
+            home: None,
         }
     }
 
@@ -340,6 +343,7 @@ impl Hub {
             deleting: Default::default(),
             history_folded: false,
             history_all: false,
+            home: None,
         }
     }
 
@@ -360,12 +364,82 @@ impl Hub {
         if self.agent.is_empty() && self.service_version < 5 { vec!["hermes-acp".into()] } else { self.agent.clone() }
     }
 
-    /// A new session of the window's agent, on the window's machine in the folder given to the window.
-    pub fn new_session(&mut self, cx: &mut Context<Self>) {
-        self.asked_new = true;
-        let (cwd, machine) = (self.cwd.clone(), self.machine.clone());
-        self.send(ToService::New { agent: self.own_agent(), cwd, load: String::new(), title: String::new(), id: self.agent_id.clone(), machine });
-        cx.notify();
+    /// The window's agent as its machine lists it: `--agent ID`, else the one run by the window's command (by
+    /// its program's name when the command is a bare one), else that machine's first.
+    fn own_def(&self) -> Option<AgentDef> {
+        let agents = self.agents_of(&self.machine);
+        let program = |c: &[String]| c.first().and_then(|p| std::path::Path::new(p).file_name().map(|f| f.to_os_string()));
+        agents
+            .iter()
+            .find(|d| !self.agent_id.is_empty() && d.id == self.agent_id)
+            .or_else(|| agents.iter().find(|d| !self.agent.is_empty() && d.command == self.agent))
+            .or_else(|| agents.iter().find(|d| !self.agent.is_empty() && program(&d.command) == program(&self.agent) && d.command.get(1..) == self.agent.get(1..)))
+            .or_else(|| agents.first())
+            .cloned()
+    }
+
+    /// The agent the home view's `+` dialog picks first: the window's own.
+    pub fn home_agent(&self) -> String {
+        self.own_def().map(|d| d.id).unwrap_or_default()
+    }
+
+    /// A New sent from here hasn't been answered yet.
+    pub fn opening(&self) -> bool {
+        self.asked_new
+    }
+
+    /// The service of `machine` answers `PastOf` and `DeletePastOf` (v8), through this one.
+    fn asks_of(&self, machine: &str) -> bool {
+        let first = machine.split('/').next().unwrap_or_default();
+        self.service_version >= 8 && (first.is_empty() || self.machine_info(first).is_some_and(|m| m.state == Link::Up && m.version >= 8))
+    }
+
+    /// The past sessions of every agent HISTORY shows that has no session open to list them through: the
+    /// window's own, and those of the closed sessions. Each is asked of its machine's service, which runs the
+    /// agent for that alone (`ToService::PastOf`): once, unless `force`d (HISTORY's Refresh).
+    pub fn want_history(&mut self, force: bool) {
+        const EVERY: Duration = Duration::from_secs(30);
+        let mut want: Vec<(String, AgentDef, Caps)> = vec![];
+        // the window's own agent is asked even when its kind isn't known to list: its `initialize` tells (the
+        // answer keeps an empty list for one that doesn't, not asked again but by Refresh)
+        if self.machine_listed
+            && let Some(d) = self.own_def()
+        {
+            let caps = Caps { list: true, ..crate::agents::Kind::of(&d.kind).caps() };
+            want.push((self.machine.clone(), d, caps));
+        }
+        for s in &self.sessions {
+            want.push((s.machine.clone(), AgentDef { id: s.agent_id.clone(), label: s.label(), kind: s.kind.clone(), command: s.agent.clone() }, s.caps()));
+        }
+        let mut asks = vec![];
+        for (machine, def, caps) in want {
+            let key = crate::proto::agent_key(&machine, &def.id, &def.command);
+            if !caps.list || self.through(&key).is_some() || !self.asks_of(&machine) {
+                continue;
+            }
+            let entry = self.past.entry(key).or_insert_with(|| Past {
+                label: def.label.clone(),
+                machine: machine.clone(),
+                kind: def.kind.clone(),
+                agent_id: def.id.clone(),
+                command: def.command.clone(),
+                caps,
+                list: None,
+                error: String::new(),
+                pending: false,
+                asked: None,
+            });
+            let recent = entry.asked.is_some_and(|t| t.elapsed() < EVERY);
+            if entry.pending || (!force && (entry.list.is_some() || recent)) {
+                continue;
+            }
+            entry.asked = Some(std::time::Instant::now());
+            entry.pending = true;
+            asks.push(ToService::PastOf { machine, id: def.id, agent: def.command });
+        }
+        for a in asks {
+            self.send(a);
+        }
     }
 
     /// The agents of `machine` (empty: the service's own).
@@ -463,7 +537,14 @@ impl Hub {
         let title = if past.title.trim().is_empty() { "Untitled".to_string() } else { past.title.clone() };
         let Some(entry) = self.past.get_mut(key) else { return };
         let Some(sid) = self.sessions.iter().filter(|s| s.agent_key() == key && s.status != Status::Closed && !s.acp.is_empty()).max_by_key(|s| s.last).map(|s| s.sid.clone()) else {
-            entry.error = format!("“{title}” wasn't deleted: open a {} session first.", entry.label);
+            // none open: its machine's service deletes it, by the agent's CLI or an agent run for it (v8)
+            let (machine, id, agent) = (entry.machine.clone(), entry.agent_id.clone(), entry.command.clone());
+            if self.asks_of(&machine) {
+                self.deleting.insert(past.id.clone());
+                self.send(ToService::DeletePastOf { machine, id, agent, session: past.id.clone() });
+            } else if let Some(entry) = self.past.get_mut(key) {
+                entry.error = format!("“{title}” wasn't deleted: open a {} session first.", entry.label);
+            }
             cx.notify();
             return;
         };
@@ -502,7 +583,8 @@ impl Hub {
         self.send(ToService::Past { sid: sid.to_string() });
     }
 
-    /// Every agent's past sessions listed again (HISTORY's Refresh).
+    /// Every agent's past sessions listed again (HISTORY's Refresh): through an open session of it, else by its
+    /// machine's service.
     pub fn refresh_past(&mut self) {
         let keys: Vec<String> = self.sessions.iter().map(|s| s.agent_key()).collect();
         for key in keys {
@@ -510,6 +592,7 @@ impl Hub {
                 self.want_past(&sid, true);
             }
         }
+        self.want_history(true);
     }
 
     pub fn close_session(&self, sid: &str) {
@@ -557,7 +640,36 @@ impl Hub {
                     self.send(ToService::Stats { on: true });
                 }
             }
-            Incoming::Msg(FromService::Machines { list }) => self.machines = list,
+            Incoming::Msg(FromService::Machines { list }) => {
+                self.machines = list;
+                // a machine that came up (or a newer build there) lists its agents' sessions now
+                self.want_history(false);
+            }
+            Incoming::Msg(FromService::PastOf { machine, id, agent, caps, list, error }) => {
+                let key = crate::proto::agent_key(&machine, &id, &agent);
+                if let Some(p) = self.past.get_mut(&key) {
+                    p.pending = false;
+                    p.caps = caps;
+                    p.error = error;
+                    // empty for an agent that lists none (its `initialize` says so): HISTORY says so
+                    p.list = Some(list.clone());
+                }
+                for p in &list {
+                    self.list_folder(&machine, &p.cwd, cx);
+                }
+            }
+            Incoming::Msg(FromService::DeletedOf { machine, id, agent, session, error }) => {
+                self.deleting.remove(&session);
+                if let Some(p) = self.past.get_mut(&crate::proto::agent_key(&machine, &id, &agent)) {
+                    if error.is_empty() {
+                        if let Some(list) = p.list.as_mut() {
+                            list.retain(|x| x.id != session);
+                        }
+                    } else {
+                        p.error = format!("It wasn't deleted: {error}");
+                    }
+                }
+            }
             Incoming::Msg(FromService::Stats { machine, stats }) => {
                 self.stats.insert(machine, stats);
             }
@@ -598,6 +710,7 @@ impl Hub {
                     crate::notify::set_badge(waiting);
                 }
                 self.sessions = list;
+                self.want_history(false);
             }
             Incoming::Msg(FromService::Opened { sid }) => {
                 if std::mem::take(&mut self.asked_new) {
@@ -765,19 +878,42 @@ impl Render for Hub {
                 return div().size_full().child(view).into_any_element();
             }
         }
-        // no session yet: the service is starting, every session was closed, or the list with the one just
-        // opened hasn't come
-        let fonts = fonts(cx);
+        // no session shown: the service is starting, its machine not reached yet, the list with the one just
+        // opened hasn't come; else none is open (none at all, or none picked), and the home view shows
         let machine = self.machine_info(&self.machine).filter(|_| !self.machine_listed);
-        let (line, can_open) = match (&self.conn, machine) {
-            (Conn::Connecting, _) => (format!("Connecting to the agent service ({})…", self.host), false),
-            (Conn::Down(why), _) => (format!("The agent service ({}) can't be reached: {why}. Trying again…", self.host), false),
-            (Conn::Up, Some(m)) if m.state == Link::Down => (format!("{} can't be reached: {}. Trying again…", m.name, m.why), false),
-            (Conn::Up, Some(m)) => (format!("Connecting to {}…", m.name), false),
-            (Conn::Up, None) if !self.machine.is_empty() && !self.machine_listed => (format!("Connecting to {}…", self.machine), false),
-            (Conn::Up, None) if self.asked_new || !self.listed || self.selected.is_some() => ("Opening a session…".to_string(), false),
-            (Conn::Up, None) => ("No session open.".to_string(), true),
+        let line = match (&self.conn, machine) {
+            (Conn::Connecting, _) => Some(format!("Connecting to the agent service ({})…", self.host)),
+            (Conn::Down(why), _) => Some(format!("The agent service ({}) can't be reached: {why}. Trying again…", self.host)),
+            (Conn::Up, Some(m)) if m.state == Link::Down => Some(format!("{} can't be reached: {}. Trying again…", m.name, m.why)),
+            (Conn::Up, Some(m)) => Some(format!("Connecting to {}…", m.name)),
+            (Conn::Up, None) if !self.machine.is_empty() && !self.machine_listed => Some(format!("Connecting to {}…", self.machine)),
+            (Conn::Up, None) if !self.listed => Some("Listing the sessions…".to_string()),
+            (Conn::Up, None) if self.selected.is_some() => Some("Opening a session…".to_string()),
+            (Conn::Up, None) => None,
         };
+        let Some(line) = line else {
+            let home = match self.home.clone() {
+                Some(v) => v,
+                None => {
+                    let hub = cx.entity().downgrade();
+                    let def = self.own_def().unwrap_or_default();
+                    let info = SessionInfo { machine: self.machine.clone(), cwd: self.cwd.clone(), agent_id: def.id, agent: def.command, label: def.label, kind: def.kind, ..Default::default() };
+                    let (machine, cwd) = (self.machine.clone(), self.cwd.clone());
+                    self.list_folder(&machine, &cwd, cx);
+                    let v = cx.new(|cx| ChatView::home(hub, info, window, cx));
+                    self.home = Some(v.clone());
+                    v
+                }
+            };
+            // the keys go to it (⌘K), as to a session's composer
+            if self.shown.as_deref() != Some("") {
+                self.shown = Some(String::new());
+                let v = home.clone();
+                window.defer(cx, move |window, cx| v.update(cx, |v, cx| v.focus_composer(window, cx)));
+            }
+            return div().size_full().child(home).into_any_element();
+        };
+        let fonts = fonts(cx);
         div()
             .size_full()
             .bg(c(BG_SIDE))
@@ -790,25 +926,6 @@ impl Render for Hub {
             .justify_center()
             .gap(px(14.))
             .child(div().text_size(px(14.)).text_color(c(FG_MUTED)).child(SharedString::from(line)))
-            .when(can_open, |d| {
-                d.child(
-                    div()
-                        .id("open-first")
-                        .h(px(30.))
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(5.))
-                        .bg(ca(ACCENT, 0.12))
-                        .border_1()
-                        .border_color(ca(ACCENT, 0.6))
-                        .text_size(px(13.))
-                        .text_color(c(ACCENT))
-                        .cursor_pointer()
-                        .child("New session")
-                        .on_click(cx.listener(|h, _: &gpui::ClickEvent, _, cx| h.new_session(cx))),
-                )
-            })
             .into_any_element()
     }
 }

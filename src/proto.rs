@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::acp::Event;
 
 /// One more for each message added.
-pub const VERSION: u32 = 7;
+pub const VERSION: u32 = 8;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
@@ -100,6 +100,28 @@ pub enum ToService {
     /// the machines' load (CPU, memory, GPU) every 2 s while `on`, this machine's and those it reaches: answered
     /// with `Stats` (v7)
     Stats { on: bool },
+    /// the past sessions of one of `machine`'s agents (`id`, else the command `agent`, as `New` picks one), for
+    /// HISTORY when none of its sessions is open: the service starts the agent for this alone (ACP `initialize`,
+    /// then `session/list`) and stops it, no session opened; answered with `PastOf` (v8)
+    PastOf {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        agent: Vec<String>,
+    },
+    /// one of them deleted for good, the same way (Hermes and OpenClaw through their CLI, others by
+    /// `session/delete`): answered with `DeletedOf` (v8)
+    DeletePastOf {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        agent: Vec<String>,
+        session: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -159,6 +181,41 @@ pub enum FromService {
         folder: Option<crate::icons::Folder>,
     },
     Err { msg: String },
+    /// `ToService::PastOf` answered, its `machine`, `id` and `agent` as asked: what the agent's `initialize`
+    /// says it does with its kind's (`caps.list` false: it lists none), its sessions newest first, or why not
+    /// (v8)
+    PastOf {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        agent: Vec<String>,
+        #[serde(default)]
+        caps: Caps,
+        #[serde(default)]
+        list: Vec<crate::acp::PastSession>,
+        #[serde(default)]
+        error: String,
+    },
+    /// `ToService::DeletePastOf` done, or why not (v8)
+    DeletedOf {
+        #[serde(default)]
+        machine: String,
+        #[serde(default)]
+        id: String,
+        #[serde(default)]
+        agent: Vec<String>,
+        session: String,
+        #[serde(default)]
+        error: String,
+    },
+}
+
+/// Which agent it is, for its past sessions (HISTORY): its id (else its command) on its machine.
+pub fn agent_key(machine: &str, id: &str, agent: &[String]) -> String {
+    let agent = if id.is_empty() { agent.join(" ") } else { id.to_string() };
+    if machine.is_empty() { agent } else { format!("{machine}/{agent}") }
 }
 
 /// One of the agents a service runs (`agents.rs`): from its `agents.toml`, else found on its PATH (v5).
@@ -309,8 +366,7 @@ impl SessionInfo {
 
     /// Which agent it is, for the agent's past sessions: its id (else its command) on its machine.
     pub fn agent_key(&self) -> String {
-        let agent = if self.agent_id.is_empty() { self.agent.join(" ") } else { self.agent_id.clone() };
-        if self.machine.is_empty() { agent } else { format!("{}/{agent}", self.machine) }
+        agent_key(&self.machine, &self.agent_id, &self.agent)
     }
 }
 

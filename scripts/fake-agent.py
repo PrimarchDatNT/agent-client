@@ -6,13 +6,32 @@ A prompt "stream N" answers with N text chunks (thoughts and message, a tool cal
 stop the node in the middle of); "ask …" asks the window's leave for a command (`session/request_permission`)
 and answers once it has it; any other prompt gets a one-line answer. `session/load`
 replays a short history; `session/list` lists the sessions made here. Stdlib only.
+
+With FAKE_AGENT_STORE=FILE its sessions outlive it, as an agent's own history does (scripts/history-check.py):
+they are kept in FILE ({"sessions": [[id, cwd, title], …], "news": how many session/new made}), and it says it
+lists and deletes them (`session/delete`).
 """
 import json
+import os
 import sys
 import time
 
 out = sys.stdout
 sessions = []
+STORE = os.environ.get("FAKE_AGENT_STORE", "")
+news = 0
+if STORE and os.path.exists(STORE):
+    with open(STORE) as f:
+        kept = json.load(f)
+    sessions = [tuple(x) for x in kept.get("sessions", [])]
+    news = kept.get("news", 0)
+
+
+def keep():
+    if STORE:
+        with open(STORE + ".tmp", "w") as f:
+            json.dump({"sessions": sessions, "news": news}, f)
+        os.replace(STORE + ".tmp", STORE)
 
 
 def send(msg):
@@ -49,6 +68,7 @@ def stream(sid, n):
 
 
 def main():
+    global sessions, news
     for line in sys.stdin:
         try:
             m = json.loads(line)
@@ -58,18 +78,27 @@ def main():
         if mid is None:
             continue  # notifications (session/cancel): nothing to stop
         if method == "initialize":
-            r = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}, "agentInfo": {"name": "fake-agent", "version": "1"}}
+            caps = {"loadSession": True}
+            if STORE:
+                caps["sessionCapabilities"] = {"list": {}, "delete": {}}
+            r = {"protocolVersion": 1, "agentCapabilities": caps, "agentInfo": {"name": "fake-agent", "version": "1"}}
         elif method == "session/new":
             sid = f"fake-{int(time.time() * 1000)}-{len(sessions)}"
-            sessions.append((sid, p.get("cwd", "/")))
+            sessions.append((sid, p.get("cwd", "/"), "fake"))
+            news += 1
+            keep()
             r = {"sessionId": sid}
+        elif method == "session/delete":
+            sessions = [x for x in sessions if x[0] != p.get("sessionId")]
+            keep()
+            r = {}
         elif method == "session/load":
             sid = p["sessionId"]
             chunk(sid, "user_message_chunk", "stream 3")
             chunk(sid, "agent_message_chunk", "loaded again")
             r = {}
         elif method == "session/list":
-            r = {"sessions": [{"sessionId": s, "cwd": c, "title": "fake"} for s, c in sessions]}
+            r = {"sessions": [{"sessionId": x[0], "cwd": x[1], "title": x[2] if len(x) > 2 else "fake"} for x in sessions]}
         elif method == "session/prompt":
             sid = p["sessionId"]
             text = "".join(b.get("text", "") for b in p.get("prompt", []))

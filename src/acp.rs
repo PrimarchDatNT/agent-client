@@ -265,6 +265,73 @@ async fn run(args: Vec<String>, kind: Kind, cwd: PathBuf, load: Option<String>, 
     Ok(())
 }
 
+/// What `once` does with an agent started for it alone.
+pub enum Once {
+    /// its sessions (`session/list`)
+    List,
+    /// one of them deleted for good (`session/delete`)
+    Delete(String),
+}
+
+/// What an agent's `initialize` says it does besides prompts: list its sessions, load one, delete one.
+pub type AcpCaps = (bool, bool, bool);
+
+/// An agent started for one thing outside any session (HISTORY with none of its sessions open): `initialize`,
+/// then `what`, then it is stopped; no session is opened, so none is left behind in the agent's own history.
+/// What its `initialize` says it does, and its sessions (for `List`; none for an agent that doesn't list), or
+/// why not. Blocks, so on a thread of its own; given up after `ONCE_MAX`.
+pub fn once(args: Vec<String>, what: Once) -> Result<(AcpCaps, Vec<PastSession>), String> {
+    const ONCE_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+    // the watchdog: fires after ONCE_MAX unless `stop` goes first (dropped when this returns)
+    let (fire, fired) = async_channel::bounded::<()>(1);
+    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = stopped.recv_timeout(ONCE_MAX) {
+            let _ = fire.try_send(());
+        }
+    });
+    let work = async move {
+        let agent = AcpAgent::from_args(args).map_err(|e| e.to_string())?;
+        let done = agent_client_protocol::Client
+            .v1()
+            .connect_with(agent, async move |cx: ConnectionTo<Agent>| {
+                let init = cx
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_info(Implementation::new("agent-client", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .block_task()
+                    .await?;
+                let caps = &init.agent_capabilities;
+                let acp = (caps.session_capabilities.list.is_some(), caps.load_session, caps.session_capabilities.delete.is_some());
+                let result = match what {
+                    Once::List if acp.0 => match list_past(&cx).await {
+                        Event::Past { list, error } if error.is_empty() => Ok(list),
+                        Event::Past { error, .. } => Err(error),
+                        _ => Ok(vec![]),
+                    },
+                    Once::List => Ok(vec![]),
+                    Once::Delete(id) if acp.2 => cx.send_request(DeleteSessionRequest::new(id)).block_task().await.map(|_| vec![]).map_err(|e| e.to_string()),
+                    Once::Delete(_) => Err("this agent can't delete its sessions from here".to_string()),
+                };
+                Ok((acp, result))
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let (acp, result) = done;
+        result.map(|list| (acp, list))
+    };
+    let r = futures::executor::block_on(async move {
+        let (work, timeout) = (std::pin::pin!(work), std::pin::pin!(fired.recv()));
+        match futures::future::select(work, timeout).await {
+            futures::future::Either::Left((r, _)) => r,
+            futures::future::Either::Right(_) => Err(format!("no answer in {} s", ONCE_MAX.as_secs())),
+        }
+    });
+    drop(stop);
+    r
+}
+
 /// The agent's sessions through `session/list`, page after page up to `PAST_MAX`.
 async fn list_past(cx: &ConnectionTo<Agent>) -> Event {
     const PAST_MAX: usize = 300;
@@ -290,4 +357,27 @@ async fn list_past(cx: &ConnectionTo<Agent>) -> Event {
         }
     }
     Event::Past { list, error: String::new() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// scripts/fake-agent.py with a store of its own: two sessions in it, none made by `once`.
+    #[test]
+    fn once_lists_and_deletes_without_opening_a_session() {
+        let store = std::env::temp_dir().join(format!("agent-client-once-{}.json", std::process::id()));
+        std::fs::write(&store, r#"{"sessions": [["a", "/tmp", "one"], ["b", "/tmp", "two"]], "news": 0}"#).unwrap();
+        let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/fake-agent.py");
+        let agent = vec!["env".to_string(), format!("FAKE_AGENT_STORE={}", store.display()), "python3".into(), fake.into()];
+        let (caps, list) = once(agent.clone(), Once::List).expect("listed");
+        assert_eq!(caps, (true, true, true));
+        assert_eq!(list.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
+        once(agent.clone(), Once::Delete("a".into())).expect("deleted");
+        let kept = std::fs::read_to_string(&store).unwrap();
+        let _ = std::fs::remove_file(&store);
+        assert!(kept.contains(r#""news": 0"#) && !kept.contains(r#"["a","#) && kept.contains(r#"["b","#), "{kept}");
+        // one that can't be started says why
+        assert!(once(vec!["/nonexistent/agent".into()], Once::List).is_err());
+    }
 }

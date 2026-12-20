@@ -729,6 +729,37 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 _ => g.record(&sid, Event::Deleted { id, error: "this agent can't delete its sessions from here".into() }),
             }
         }
+        ToService::PastOf { machine, id, agent } if !machine.is_empty() && machine != g.name => {
+            crate::machines::ask(&mut g, client, &machine, crate::machines::Ask::Past { id, agent });
+        }
+        ToService::DeletePastOf { machine, id, agent, session } if !machine.is_empty() && machine != g.name => {
+            crate::machines::ask(&mut g, client, &machine, crate::machines::Ask::Delete { id, agent, session });
+        }
+        ToService::PastOf { id, agent, .. } => {
+            let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
+            let (def, kind) = pick_agent(&id, agent.clone());
+            // off the lock: the agent takes a second or more to start
+            std::thread::spawn(move || {
+                let (caps, list, error) = match acp::once(def.command, acp::Once::List) {
+                    Ok(((list, load, delete), past)) => (agents::with_acp(kind.caps(), list, load, delete), past, String::new()),
+                    Err(e) => (kind.caps(), vec![], e),
+                };
+                let _ = tx.send(line(&FromService::PastOf { machine: String::new(), id, agent, caps, list, error }));
+            });
+        }
+        ToService::DeletePastOf { id, agent, session, .. } => {
+            let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
+            let (def, kind) = pick_agent(&id, agent.clone());
+            log(&format!("deleting {}'s session {session}, none of its sessions open", def.label));
+            std::thread::spawn(move || {
+                // through its CLI (Hermes, OpenClaw), else over ACP by an agent started for it
+                let error = match kind.delete(&def.command, &session) {
+                    Some(r) => r.err().unwrap_or_default(),
+                    None => acp::once(def.command, acp::Once::Delete(session.clone())).err().unwrap_or_default(),
+                };
+                let _ = tx.send(line(&FromService::DeletedOf { machine: String::new(), id, agent, session, error }));
+            });
+        }
         ToService::Folders { input, recent, machine } if !machine.is_empty() && machine != g.name => crate::machines::folders(&mut g, client, &machine, input, recent),
         ToService::Folders { input, recent, .. } => {
             let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());

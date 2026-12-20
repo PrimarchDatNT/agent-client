@@ -18,11 +18,15 @@ tools that ran. The raw ACP traffic is there too.
   calls in order; "N earlier calls" reveals 10 more), then its protocol traffic. A click on a section's
   header folds it, a click on the card's row folds its details, and `«` above the chat (Ctrl+Shift+B) hides the
   whole tree. Under the sessions, **HISTORY** lists the agents' other sessions, newest first, every agent's
-  together (ACP `session/list`, asked again after turns and by Refresh): a click opens one again with its whole
+  together (ACP `session/list`, asked again after turns and by Refresh). An agent with no session open (the
+  window's own, or one whose sessions are all closed) is listed by its machine's service, which starts it for that
+  alone (`initialize`, `session/list`) and stops it: no session is opened, so none is left behind in the agent's
+  history (Hermes: about 1.5 s on the Mac). A click opens one again with its whole
   conversation (`session/load`, which the agent answers by replaying it), to go on with it. Its trash button (on
   hover) deletes one for good after asking, as claude-sessions deletes a recent session: Hermes and OpenClaw
   through their CLI on the agent's machine (`hermes sessions delete`, `openclaw sessions delete`), Claude Code
-  over ACP (`session/delete`). None of them can restore one.
+  over ACP (`session/delete`), by an agent started for that alone when none of its sessions is open. None of them
+  can restore one.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
@@ -256,8 +260,9 @@ agent-client --cwd /srv/project -- ssh -T myhost hermes-acp
 ```
 
 The window shows the most recent session of its machine (else of any machine); opening it starts no session.
-With none at all it says "No session open." beside a New session button, which starts one in DIR. `+` opens
-another, on any machine, of any of its agents.
+With none at all it shows the tree beside "No session open.": MACHINE, the empty SESSIONS with its `+`, HISTORY
+(listed without a session, above) to open a past one again, and ⌘K; its New session… button opens the `+`
+dialog, the window's agent and DIR picked. `+` opens another, on any machine, of any of its agents.
 
 Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 
@@ -360,8 +365,9 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `scripts/install-linux.sh` | the icon and a desktop entry, on Linux |
 | `scripts/install-cachyos.sh` | Hermes and agent-client on CachyOS/Arch/Manjaro, packages included |
 | `scripts/nodes-check.py` | a session on another service: the link cut mid-turn (a minute, two services here; or ssh to a real machine), then every event once, in order |
+| `scripts/history-check.py` | HISTORY with no session open: two services here (one as another machine), each lists a stand-in agent's past sessions and deletes one, no session opened, no agent left running |
 | `scripts/agents-check.py` | each agent checked through a service of its own: prompt, permission allowed and denied, cancel, catch-up, History, close, deleting the test session |
-| `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces (`slow N` for a long turn, `ask …` for a permission request), the window opening it, a restart |
+| `scripts/bench-log.py`, `scripts/fake-agent.py` | the log measured: a service of its own (`AGENT_CLIENT_DIR`), a stand-in agent streaming N pieces (`slow N` for a long turn, `ask …` for a permission request; `FAKE_AGENT_STORE=FILE` keeps its sessions there, listed and deleted), the window opening it, a restart |
 
 ## License
 

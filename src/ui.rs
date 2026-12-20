@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolCallStatus, ToolKind};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
+    AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, FollowMode, FontWeight, KeyDownEvent, ListAlignment, ListState, MouseButton,
     ImageSource, RenderImage, ScrollHandle, SharedString, Stateful, Subscription, WeakEntity, Window, WindowId, Anchor, anchored, deferred, div, img, list, px,
 };
 use std::sync::Arc;
@@ -187,6 +187,10 @@ pub struct ChatView {
     find_pick: usize,
     find_keys: Option<Subscription>,
     find_scroll: ScrollHandle,
+    /// the window's view while no session is shown (`home`): no session of its own, the tree's sessions, HISTORY
+    /// and `+` around a New session button; `focus` takes the keys (⌘K) as no composer shows
+    home: bool,
+    focus: FocusHandle,
 }
 
 impl ChatView {
@@ -289,6 +293,8 @@ impl ChatView {
             find_pick: 0,
             find_keys: None,
             find_scroll: ScrollHandle::new(),
+            home: false,
+            focus: cx.focus_handle(),
         };
         this.subscribe_inputs(window, cx);
         this.refresh_ledger();
@@ -348,6 +354,16 @@ impl ChatView {
         Self::new(name, place, Thread::default(), ApiTrace::default(), vec![], Some((hub, info)), window, cx)
     }
 
+    /// The window's view while no session is shown: `info` names no session, only the machine, folder and agent
+    /// that New session starts on.
+    pub fn home(hub: WeakEntity<Hub>, info: SessionInfo, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut v = Self::new(String::new(), String::new(), Thread::default(), ApiTrace::default(), vec![], Some((hub, info)), window, cx);
+        v.home = true;
+        v.state = State::Ready;
+        v.label = "Agent Client".into();
+        v
+    }
+
     pub fn last_seq(&self) -> u64 {
         self.last_seq
     }
@@ -378,6 +394,10 @@ impl ChatView {
     /// The new-session dialog (`+`): this session's machine and agent picked, its folder in the field, the rows
     /// for it asked.
     pub fn focus_composer(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home {
+            window.focus(&self.focus, cx);
+            return;
+        }
         self.input.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -540,7 +560,10 @@ impl ChatView {
         let folder = if home.is_empty() { self.cwd.clone() } else { crate::folders::tilde(&self.cwd, std::path::Path::new(&home)) };
         self.new_open = true;
         self.menu = None;
-        let mine = hub.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.agent_id.clone()).unwrap_or_default();
+        let mine = match self.home {
+            true => hub.read(cx).home_agent(),
+            false => hub.read(cx).sessions.iter().find(|i| i.sid == self.sid).map(|i| i.agent_id.clone()).unwrap_or_default(),
+        };
         self.pick_machine(self.machine.clone(), &mine, &folder, window, cx);
         self.new_folder.update(cx, |s, cx| s.focus(window, cx));
     }
@@ -1121,7 +1144,7 @@ impl ChatView {
             None => col = col.child(section_header("tree-session", "SESSION".into(), None, None)).child(self.session_card(true, cx)),
         }
         // the model API calls, for an agent whose calls are followed (Hermes's api-trace plugin)
-        let api_trace = self.caps(cx).api_trace;
+        let api_trace = self.caps(cx).api_trace && !self.home;
         if api_trace {
             col = col
                 .child(divider())
@@ -1162,11 +1185,13 @@ impl ChatView {
                 );
             }
         }
-        col = col.child(divider()).child(section_header("tree-acp", "PROTOCOL".into(), None, Some(self.folded[1])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.folded[1] = !this.folded[1];
-            cx.notify();
-        })));
-        if !self.folded[1] {
+        if !self.home {
+            col = col.child(divider()).child(section_header("tree-acp", "PROTOCOL".into(), None, Some(self.folded[1])).on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                this.folded[1] = !this.folded[1];
+                cx.notify();
+            })));
+        }
+        if !self.folded[1] && !self.home {
             let selected = self.inspect == Inspect::Acp;
             col = col.child(
                 tree_row("acp-row", 44., selected, true)
@@ -1564,7 +1589,7 @@ impl ChatView {
     /// "Show all"); a click opens one again with its conversation (ACP `session/load`).
     fn history(&self, mut col: Div, hub: &Entity<Hub>, cx: &mut Context<Self>) -> Div {
         const HISTORY_FEW: usize = 6;
-        let (past, errors, pending, folded, all, rows, deleting, several) = {
+        let (past, errors, pending, folded, all, rows, deleting, several, unlisting) = {
             let h = hub.read(cx);
             // every agent's but the open ones, newest first whichever agent: (its key, its name, whether it
             // deletes, the session, its place, its folder)
@@ -1578,9 +1603,11 @@ impl ChatView {
             }
             rows.sort_by_key(|r| std::cmp::Reverse(iso_ms(&r.3.updated).unwrap_or(0)));
             let errors: Vec<String> = h.past.values().filter(|p| !p.error.is_empty()).map(|p| format!("{} on {}: {}", p.label, h.machine_name(&p.machine), p.error)).collect();
-            let listed = h.past.values().any(|p| p.list.is_some());
+            let listed = h.past.values().any(|p| p.list.is_some() && p.caps.list);
             let several = h.past.values().filter(|p| p.list.as_ref().is_some_and(|l| !l.is_empty())).count() > 1;
-            (listed, errors, h.past.values().any(|p| p.pending), h.history_folded, h.history_all, rows, h.deleting.clone(), several)
+            // asked and said it lists none (its `initialize`)
+            let unlisting: Vec<String> = h.past.values().filter(|p| p.list.is_some() && !p.caps.list).map(|p| p.label.clone()).collect();
+            (listed, errors, h.past.values().any(|p| p.pending), h.history_folded, h.history_all, rows, h.deleting.clone(), several, unlisting)
         };
         let n = rows.len();
         let badge = pending.then(|| ("listing".to_string(), ACCENT));
@@ -1629,7 +1656,11 @@ impl ChatView {
             col = col.child(note(e, DANGER));
         }
         if !past {
-            let (text, color) = if self.state == State::Closed {
+            let (text, color) = if pending {
+                ("Asking the agents…".to_string(), ACCENT)
+            } else if !unlisting.is_empty() {
+                (format!("{} doesn't list its sessions.", unlisting.join(", ")), FG_DIM)
+            } else if self.home || self.state == State::Closed {
                 ("Open a session (+) to list them.".to_string(), FG_DIM)
             } else if !self.caps(cx).list {
                 (format!("{} doesn't list its sessions.", self.label), FG_DIM)
@@ -2094,6 +2125,9 @@ impl ChatView {
     // ------------------------------------------------------------------------------------------ the chat
 
     fn main_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.home {
+            return self.home_pane(cx);
+        }
         let view = cx.entity();
         let fonts = fonts(cx);
         let chat = list(self.chat.clone(), move |ix, _window, cx| chat_row(&view, ix, cx)).size_full();
@@ -2194,6 +2228,40 @@ impl ChatView {
         }
         self.guarded = None;
         self.send("Go on with the task where you stopped.".into(), cx);
+    }
+
+    /// The home view's main pane: no session open, a New session button that opens the `+` dialog (its machine,
+    /// agent and folder picked there), and where else to start from.
+    fn home_pane(&self, cx: &mut Context<Self>) -> AnyElement {
+        let opening = self.hub_entity().is_some_and(|h| h.read(cx).opening());
+        v_flex()
+            .size_full()
+            .bg(c(term_bg()))
+            .items_center()
+            .justify_center()
+            .gap(px(14.))
+            .child(div().text_size(px(14.)).text_color(c(FG_MUTED)).child(if opening { "Opening a session…" } else { "No session open." }))
+            .when(!opening, |d| {
+                d.child(
+                    div()
+                        .id("open-first")
+                        .h(px(30.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(5.))
+                        .bg(ca(ACCENT, 0.12))
+                        .border_1()
+                        .border_color(ca(ACCENT, 0.6))
+                        .text_size(px(13.))
+                        .text_color(c(ACCENT))
+                        .cursor_pointer()
+                        .child("New session…")
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new(window, cx))),
+                )
+                .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child(format!("or open one from HISTORY · {} finds any session", if MAC { "⌘K" } else { "Ctrl+Shift+K" })))
+            })
+            .into_any_element()
     }
 
     fn closed_bar(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2465,6 +2533,7 @@ impl ChatView {
 
     fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (label, color) = match self.state {
+            _ if self.home => ("no session".to_string(), FG_DIM),
             State::Starting => ("starting".to_string(), WAIT),
             State::Ready => ("ready".to_string(), ACCENT),
             State::Running if self.stopping => (format!("stopping · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), WAIT),
@@ -2473,7 +2542,7 @@ impl ChatView {
         };
         // the model API calls, for an agent whose calls are followed
         let calls = self.api.calls();
-        let trace = self.caps(cx).api_trace.then(|| if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() });
+        let trace = (self.caps(cx).api_trace && !self.home).then(|| if calls > 0 { format!("{calls} API call{}", if calls == 1 { "" } else { "s" }) } else { "no API calls traced yet".into() });
         // the service the session lives in: its turns go on while the window is closed
         let new_build = self.hub_entity().is_some_and(|h| h.read(cx).new_build);
         let service = self.hub_entity().map(|h| {
@@ -2497,6 +2566,7 @@ impl ChatView {
             .child(match crate::style::terminal_error(cx).or_else(|| crate::icons::error(cx)) {
                 // claude-sessions says this in a toast; here it stays until the file is right again
                 Some(error) => div().id("file-error").min_w_0().truncate().text_color(c(DANGER)).child(error.clone()).tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(error.clone()).build(w, cx)).into_any_element(),
+                None if self.home => div().min_w_0().truncate().text_color(c(FG_DIM)).child("+ starts a session on any machine · a HISTORY row opens a past one again").into_any_element(),
                 None => div().min_w_0().truncate().text_color(c(FG_DIM)).child("Enter send · Shift+Enter new line · Esc stop · a call in the tree opens it on the right").into_any_element(),
             })
             .child(div().flex_1())
@@ -2598,6 +2668,7 @@ impl Render for ChatView {
             .font_family(fonts.ui)
             .font_weight(FontWeight::MEDIUM)
             .text_size(px(13.5))
+            .when(self.home, |d| d.track_focus(&self.focus))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let k = &e.keystroke;
                 // ⌘K / ⌘J on macOS, Ctrl+Shift+K / J elsewhere (claude-sessions' keys)
