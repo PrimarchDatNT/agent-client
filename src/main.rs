@@ -152,6 +152,18 @@ fn dock_icon() {
     }
 }
 
+#[cfg(target_os = "macos")]
+gpui::actions!(agent_client, [Quit]);
+
+/// ⌘Q, in the app's menu: closing the window no longer quits on macOS (the menu bar icon keeps the app).
+#[cfg(target_os = "macos")]
+fn quit_key(cx: &mut gpui::App) {
+    use gpui::{KeyBinding, Menu, MenuItem};
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+    cx.set_menus([Menu::new("Agent Client").items([MenuItem::action("Quit Agent Client", Quit)])]);
+}
+
 fn gui(a: Args) {
     use gpui::prelude::*;
 
@@ -166,9 +178,15 @@ fn gui(a: Args) {
     if !tray::first_instance(&tray::dbus_name()) {
         return;
     }
-    gpui_platform::application().run(move |cx| {
+    let app = gpui_platform::application();
+    // macOS: the Dock icon clicked, or the app started again (`open -a`), while the window is closed to the menu
+    // bar: the window again (an open window is only brought forward, by macOS)
+    app.on_reopen(|_| tray::ask(tray::Ask::Show));
+    app.run(move |cx| {
         #[cfg(target_os = "macos")]
         dock_icon();
+        #[cfg(target_os = "macos")]
+        quit_key(cx);
         gpui_component::init(cx);
         style::init(cx);
         notify::init();
@@ -185,8 +203,8 @@ fn gui(a: Args) {
         });
         tray::start();
         open_window(hub.clone(), cx).detach_and_log_err(cx);
-        // with a tray, closing the window ends only the window (the tray icon brings it back); without
-        // one, the app quits as before
+        // with a tray (the menu bar's icon on macOS), closing the window ends only the window (the icon brings it
+        // back); without one, the app quits as before
         cx.on_window_closed(|cx, _| {
             if !tray::can_hide() {
                 cx.quit();
@@ -243,8 +261,9 @@ fn show_window(hub: &gpui::Entity<hub::Hub>, cx: &mut gpui::App) -> Option<gpui:
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let active = cx.update(|cx| w.update(cx, |_, window, _| window.is_window_active()).unwrap_or(false));
-                // without a tray, closing the window quits the app (`on_window_closed`): leave it behind then
-                if !active && tray::can_hide() {
+                // without a tray, closing the window quits the app (`on_window_closed`): leave it behind then.
+                // tre's alone: macOS brings the window forward itself
+                if cfg!(target_os = "linux") && !active && tray::can_hide() {
                     cx.update(|cx| {
                         let _ = w.update(cx, |_, window, _| window.remove_window());
                         open_window(hub, cx).detach_and_log_err(cx);

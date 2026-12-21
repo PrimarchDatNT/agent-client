@@ -1,6 +1,7 @@
-//! The tray icon (StatusNotifierItem) on Linux: as in Telegram or Slack, closing the window keeps the app
-//! running while a tray shows icons — the icon brings the window back, its menu quits. Wayland can't hide a
-//! window, so it is closed and made anew; the hub (the app's state, `main.rs`) outlives it.
+//! The tray icon: a StatusNotifierItem on Linux, an icon in the menu bar on macOS (NSStatusItem). As in Telegram
+//! or Slack, closing the window keeps the app running while the icon shows — a click brings the window back, its
+//! menu (right click) quits. The window can't be hidden on Wayland, so it is closed and made anew, on macOS too;
+//! the hub (the app's state, `main.rs`) outlives it.
 //!
 //! Without a tray (no StatusNotifierHost on the session bus), closing the window quits as before
 //! (`main.rs` asks `can_hide` in its window-closed handler).
@@ -14,7 +15,7 @@ use async_channel::{Receiver, Sender};
 pub enum Ask {
     Show,
     /// the tray's menu
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     Quit,
 }
 
@@ -67,10 +68,19 @@ fn fnv1a(s: &str) -> u64 {
 
 #[cfg(target_os = "linux")]
 pub use linux::{can_hide, first_instance, release_name, retake_name, start};
+#[cfg(target_os = "macos")]
+pub use mac::{can_hide, set_count, start};
 
+/// How many sessions wait, beside the icon: the menu bar's on macOS (the StatusNotifierItem shows none).
+#[cfg(not(target_os = "macos"))]
+pub fn set_count(_n: usize) {}
+
+/// No D-Bus name to hold here: macOS keeps one app per bundle itself (`open -a` reopens the running one, `main.rs`).
 #[cfg(not(target_os = "linux"))]
 mod other {
+    #[cfg(not(target_os = "macos"))]
     pub fn start() {}
+    #[cfg(not(target_os = "macos"))]
     pub fn can_hide() -> bool {
         false
     }
@@ -85,7 +95,144 @@ mod other {
     }
 }
 #[cfg(not(target_os = "linux"))]
-pub use other::{can_hide, first_instance, release_name, retake_name, start};
+pub use other::{first_instance, release_name, retake_name};
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub use other::{can_hide, start};
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use super::{Ask, ask};
+    use objc2::rc::Retained;
+    use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+    use objc2::{AnyThread as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+    use objc2_app_kit::{
+        NSApplication, NSBitmapImageRep, NSCellImagePosition, NSEventMask, NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem,
+        NSStatusBar, NSStatusItem, NSVariableStatusItemLength,
+    };
+    use objc2_foundation::{NSData, NSSize, NSString};
+    use std::cell::{Cell, RefCell};
+
+    define_class!(
+        /// What the icon and its menu call (target and action, AppKit's way): asks of the app, as the Linux tray's.
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[name = "AgentClientStatusTarget"]
+        struct Target;
+
+        unsafe impl NSObjectProtocol for Target {}
+
+        impl Target {
+            /// The icon clicked: the window; with the right button (or Control held) the menu.
+            #[unsafe(method(clicked:))]
+            fn clicked(&self, _sender: Option<&AnyObject>) {
+                let mtm = self.mtm();
+                let event = NSApplication::sharedApplication(mtm).currentEvent();
+                let menu = event.is_some_and(|e| e.r#type() == NSEventType::RightMouseUp || e.modifierFlags().contains(NSEventModifierFlags::Control));
+                if menu { pop_menu(mtm) } else { ask(Ask::Show) }
+            }
+
+            #[unsafe(method(show:))]
+            fn show(&self, _sender: Option<&AnyObject>) {
+                ask(Ask::Show);
+            }
+
+            #[unsafe(method(quit:))]
+            fn quit(&self, _sender: Option<&AnyObject>) {
+                ask(Ask::Quit);
+            }
+        }
+    );
+
+    /// The icon, its menu and their target, for as long as the app runs (all of it AppKit's, on the main thread).
+    struct Shown {
+        item: Retained<NSStatusItem>,
+        menu: Retained<NSMenu>,
+        _target: Retained<Target>,
+    }
+
+    thread_local! {
+        static SHOWN: RefCell<Option<Shown>> = const { RefCell::new(None) };
+        /// the menu is open: its click must not open it again
+        static MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// The icon in the menu bar, from now on. On the main thread (the app's launch, `main.rs`).
+    pub fn start() {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
+        let Some(button) = item.button(mtm) else { return };
+        let target: Retained<Target> = unsafe { msg_send![super(Target::alloc(mtm).set_ivars(())), init] };
+        button.setImage(icon().as_deref());
+        // the image alone (a title, even empty, widens the item): the count adds its title (`set_count`)
+        button.setImagePosition(NSCellImagePosition::ImageOnly);
+        button.setToolTip(Some(&NSString::from_str("Agent Client")));
+        // SAFETY: the target is kept in SHOWN as long as the button lives, and answers `clicked:`
+        unsafe {
+            button.setTarget(Some(&target));
+            button.setAction(Some(sel!(clicked:)));
+        }
+        button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
+        let menu = NSMenu::new(mtm);
+        menu.addItem(&entry("Show Agent Client", sel!(show:), "", &target, mtm));
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        menu.addItem(&entry("Quit Agent Client", sel!(quit:), "q", &target, mtm));
+        SHOWN.set(Some(Shown { item, menu, _target: target }));
+    }
+
+    fn entry(title: &str, action: objc2::runtime::Sel, key: &str, target: &Target, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+        // SAFETY: the action is one of Target's methods, and the target outlives the menu (both in SHOWN)
+        unsafe {
+            let item = NSMenuItem::initWithTitle_action_keyEquivalent(mtm.alloc(), &NSString::from_str(title), Some(action), &NSString::from_str(key));
+            item.setTarget(Some(target));
+            item
+        }
+    }
+
+    /// The menu under the icon, as a click on an icon with a menu opens it (the icon highlighted meanwhile): the
+    /// menu is the item's only for this click, so a left click goes on showing the window.
+    fn pop_menu(mtm: MainThreadMarker) {
+        if MENU_OPEN.get() {
+            return;
+        }
+        // out of SHOWN before the menu runs: it tracks the mouse in a loop of its own, until it closes
+        let Some((item, menu)) = SHOWN.with_borrow(|s| s.as_ref().map(|s| (s.item.clone(), s.menu.clone()))) else { return };
+        let Some(button) = item.button(mtm) else { return };
+        MENU_OPEN.set(true);
+        item.setMenu(Some(&menu));
+        // SAFETY: performClick: with a nil sender, on the item's own button
+        let _: () = unsafe { msg_send![&*button, performClick: None::<&AnyObject>] };
+        item.setMenu(None);
+        MENU_OPEN.set(false);
+    }
+
+    /// `assets/menubar-icon*.png` (`scripts/app-icon.py`) as a template image: macOS draws it in the menu bar's
+    /// colour, light or dark.
+    fn icon() -> Option<Retained<NSImage>> {
+        const PNGS: [&[u8]; 2] = [include_bytes!("../assets/menubar-icon.png"), include_bytes!("../assets/menubar-icon@2x.png")];
+        let size = NSSize::new(18., 18.);
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        for png in PNGS {
+            let rep = NSBitmapImageRep::imageRepWithData(&NSData::with_bytes(png))?;
+            rep.setSize(size);
+            image.addRepresentation(&rep);
+        }
+        image.setTemplate(true);
+        Some(image)
+    }
+
+    /// The icon is the way back to a closed window: while it shows, closing the window keeps the app.
+    pub fn can_hide() -> bool {
+        SHOWN.with_borrow(|s| s.as_ref().is_some_and(|s| s.item.isVisible()))
+    }
+
+    /// How many sessions wait, beside the icon (nothing for none), as on the Dock icon.
+    pub fn set_count(n: usize) {
+        let Some(mtm) = MainThreadMarker::new() else { return };
+        let Some(button) = SHOWN.with_borrow(|s| s.as_ref().and_then(|s| s.item.button(mtm))) else { return };
+        button.setTitle(&NSString::from_str(&if n > 0 { n.to_string() } else { String::new() }));
+        button.setImagePosition(if n > 0 { NSCellImagePosition::ImageLeft } else { NSCellImagePosition::ImageOnly });
+    }
+}
 
 #[cfg(target_os = "linux")]
 mod linux {

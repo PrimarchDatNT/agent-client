@@ -41,6 +41,7 @@ Keys, as claude-sessions has them:
 | ⌘K | Ctrl+Shift+K | find a session on any machine: the open ones and the agents' past ones listed so far, by any words of the title, first prompt, folder, machine or agent; ↑ ↓ pick, Enter opens (a past one opens again), Esc closes |
 | ⌘J | Ctrl+Shift+J | the next session waiting for an answer, whichever machine it is on (the longest waiting first, round again) |
 | Ctrl+Shift+B | Ctrl+Shift+B | the tree hidden or shown |
+| ⌘Q | the tray icon's Quit | the app quits (the sessions go on in the service) |
 
 A session that starts waiting for an answer, or finishes a turn, while the window is closed or not in front, sends
 a notification titled with its agent and machine ("Hermes on hp"); a click shows the window on that session,
@@ -48,6 +49,11 @@ whichever machine it runs on. macOS: the app posts its own (UserNotifications; m
 them), and the Dock icon carries the number of sessions waiting; the bare binary, without its bundle, notifies
 through osascript and a click doesn't reach it. Linux: notify-send with a click action, and the count on the
 launcher (the Unity launcher entry, which KDE's task manager and Dash to Dock show).
+
+Closing the window keeps the app running while its icon shows: in the menu bar on macOS, with the number of
+sessions waiting beside it, and in the panel's tray on Linux (a StatusNotifierItem; with no tray there, closing the
+window quits). A click on the icon brings the window back, as do the Dock icon and opening the app again on macOS;
+its menu (right click) has Show and Quit.
 
 The window comes back where it was left, at its size (maximized if it was), and the tree at the width it was
 dragged to: `window.json` beside the sessions' logs. A window resized gives or takes the room from the chat.
@@ -168,7 +174,8 @@ On macOS the binary sets its own Dock icon (`assets/app-icon-512.png`, built in)
 so launchers list it and its window gets the icon.
 
 The icon is drawn in code, in one set with tre-term's and Claude Sessions': `scripts/app-icon.py` writes it as SVG
-and renders the three PNGs in `assets/` with `rsvg-convert`.
+and renders the three PNGs in `assets/` with `rsvg-convert`, and the menu bar's (`menubar-icon.png`, `@2x`): the
+badge's speech bubble alone, a template image macOS draws in the menu bar's colour.
 
 ## Agents
 
@@ -356,6 +363,7 @@ A record still in flight has a start and no end: the overview marks where it sta
 | `src/find.rs` | ⌘K's search and ⌘J's next waiting session |
 | `src/winstate.rs` | the window's place, size and tree width, kept |
 | `src/notify.rs` | notifications and the waiting count on the app's icon |
+| `src/tray.rs` | the tray icon (Linux) and the menu bar icon (macOS): the window shown again, quit |
 | `src/ui/ledger.rs` | the Trajectory tab: toolbar, timing overview, ledger |
 | `src/style.rs` | palette and fonts |
 | `src/icons.rs`, `src/icons.toml` | Papirus icons and claude-sessions' icon rules |

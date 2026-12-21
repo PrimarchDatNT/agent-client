@@ -25,11 +25,12 @@ libc = "0.2"
 # the MACHINE section's numbers, sampled by each node (sysmon.rs); claude-sessions' version and features
 sysinfo = { version = "0.40", default-features = false, features = ["system", "component", "gpu"] }
 
-# the Dock icon of a bare binary (no bundle to take one from); the same crates and versions gpui uses
+# the Dock icon of a bare binary (no bundle to take one from), and the menu bar icon with its menu (tray.rs); the
+# same crates and versions gpui uses
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSDockTile"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSString", "NSBundle", "NSError", "NSObject"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder", "NSDockTile", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSButton", "NSControl", "NSView", "NSCell", "NSMenu", "NSMenuItem", "NSEvent", "NSImageRep", "NSBitmapImageRep"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSData", "NSString", "NSBundle", "NSError", "NSObject", "NSGeometry"] }
 # the app's own notifications (a click shows the session) and the Dock badge: claude-sessions' crates (notify.rs)
 block2 = "0.6"
 objc2-user-notifications = { version = "0.3", default-features = false, features = ["std", "block2", "UNUserNotificationCenter", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotification", "UNNotificationTrigger"] }

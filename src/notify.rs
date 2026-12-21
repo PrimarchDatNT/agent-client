@@ -103,8 +103,10 @@ pub fn send(sid: String, title: String, body: String) {
     });
 }
 
-/// How many sessions wait for an answer, on the app's icon; 0 hides it. Called when it changes, on the UI thread.
+/// How many sessions wait for an answer, on the app's icon (and beside the menu bar's on macOS); 0 hides it. Called
+/// when it changes, on the UI thread.
 pub fn set_badge(n: usize) {
+    crate::tray::set_count(n);
     #[cfg(target_os = "macos")]
     mac::set_badge(n);
     #[cfg(target_os = "linux")]

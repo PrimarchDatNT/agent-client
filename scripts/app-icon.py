@@ -1,5 +1,6 @@
 """Draws the agent-client icon: assets/app-icon.png (1024 px, the master the installers resize), assets/app-icon-512.png
-(embedded: the macOS Dock icon) and assets/app-icon-128.png.
+(embedded: the macOS Dock icon) and assets/app-icon-128.png; and the macOS menu bar icon, assets/menubar-icon.png and
+menubar-icon@2x.png (18 pt: the badge's speech bubble and spark alone, black on clear, a template image macOS colours).
 
 Drawn here as SVG and rendered with rsvg-convert, in one style with the icons of tre-term and Claude Sessions: a blue
 tile with rounded corners and a soft light from the top; on it a light card at the top right showing the app (the
@@ -96,6 +97,19 @@ def tile():
 </g>"""
 
 
+def menubar_svg():
+    """The menu bar icon: the badge's speech bubble with its spark cut out, black on clear (a template image: macOS
+    draws it in the menu bar's own colour). The bubble and its tail fill the square, a little room around."""
+    side = 272
+    x, y = GX - side / 2, GY + 4 - side / 2
+    hole = glyph().replace(BOTTOM, "#000")
+    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}" viewBox="{x} {y} {side} {side}">
+<mask id="m" maskUnits="userSpaceOnUse" x="{x}" y="{y}" width="{side}" height="{side}">{hole}</mask>
+<rect x="{x}" y="{y}" width="{side}" height="{side}" fill="#000" mask="url(#m)"/>
+</svg>
+"""
+
+
 def svg():
     k = GRID / W
     r = TILE_RX * k
@@ -119,7 +133,12 @@ def main():
             f.write(svg())
         for name, n in (("app-icon.png", 1024), ("app-icon-512.png", 512), ("app-icon-128.png", 128)):
             subprocess.run(["rsvg-convert", "-w", str(n), "-h", str(n), src, "-o", os.path.join("assets", name)], check=True)
-    print("assets/app-icon.png, assets/app-icon-512.png, assets/app-icon-128.png")
+        bar = os.path.join(t, "menubar.svg")
+        with open(bar, "w") as f:
+            f.write(menubar_svg())
+        for name, n in (("menubar-icon.png", 18), ("menubar-icon@2x.png", 36)):
+            subprocess.run(["rsvg-convert", "-w", str(n), "-h", str(n), bar, "-o", os.path.join("assets", name)], check=True)
+    print("assets/app-icon.png, assets/app-icon-512.png, assets/app-icon-128.png, assets/menubar-icon.png, assets/menubar-icon@2x.png")
 
 
 if __name__ == "__main__":
