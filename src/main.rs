@@ -169,8 +169,8 @@ fn gui(a: Args) {
 
     // `-- ssh [opts] HOST CMD`: the machine HOST, reached with that prefix, running CMD
     let (machine, command, agent) = match api::ssh_prefix(&a.agent) {
-        Some(prefix) => (machines::name_of(&api::host(&a.agent)), prefix.clone(), a.agent[prefix.len()..].to_vec()),
-        None => (a.host.clone(), vec![], a.agent.clone()),
+        Some(prefix) => (machines::window_machine(&api::host(&a.agent), &machines::own_name()), prefix.clone(), a.agent[prefix.len()..].to_vec()),
+        None => (machines::window_machine(&a.host, &machines::own_name()), vec![], a.agent.clone()),
     };
     // on another machine, the home there unless a folder was given
     let cwd = if !machine.is_empty() && !a.cwd_given { "~".to_string() } else { a.cwd.display().to_string() };
@@ -399,7 +399,7 @@ fn probe(a: Args, prompt: String) {
             }
             acp::Event::Api(line) => api_line(&mut trace, &mut api, stamp(t0), &line),
             // logged by the service only
-            acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) | acp::Event::Past { .. } | acp::Event::Deleted { .. } => {}
+            acp::Event::ApiLive | acp::Event::Prompt(_) | acp::Event::Answered { .. } | acp::Event::Settings { .. } | acp::Event::Failed(_) | acp::Event::Past { .. } | acp::Event::Deleted { .. } => {}
         }
     }
 }

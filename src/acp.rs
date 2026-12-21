@@ -58,6 +58,8 @@ pub enum Event {
     Closed(String),
     /// a line of the model API trace (see `api.rs`)
     Api(String),
+    /// the trace's lines up to here were in the file before it was first read: history (`guard.rs` counts none)
+    ApiLive,
     /// the turn guard stopped the turn (`guard.rs`): the limit it passed
     Guarded(String),
     /// a prompt sent to the agent

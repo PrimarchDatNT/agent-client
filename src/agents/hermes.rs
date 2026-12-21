@@ -102,6 +102,9 @@ fn section(name: &str, out: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// The line the follower prints after the trace's history: not JSON, so no trace line is it.
+const LIVE: &str = "LIVE";
+
 /// Stops a trace follower when dropped: its stdin closes, `read` returns, and `kill 0` ends the pipeline.
 pub struct Follower(#[allow(dead_code)] ChildStdin);
 
@@ -114,9 +117,12 @@ pub fn follow(agent: &[String], session: &str, events: Sender<Event>) -> Option<
         return None;
     }
     // `read` waits for our end of stdin to close; `kill 0` then stops the pipeline with its shell.
+    // The file's lines at the start are history: listed, then `LIVE`, then the lines that come after (the service
+    // counts only those for the turn guard). The count is made where the file is, so no clock is compared.
     let script = format!(
-        "tail -n +1 -F \"${{HERMES_HOME:-$HOME/.hermes}}/plugin-data/api-trace/events.jsonl\" 2>/dev/null \
-         | grep --line-buffered -F '\"sid\": \"{session}\"' & read x; kill 0"
+        "f=\"${{HERMES_HOME:-$HOME/.hermes}}/plugin-data/api-trace/events.jsonl\"; n=$(( $(wc -l < \"$f\" 2>/dev/null || echo 0) )); \
+         {{ head -n $n \"$f\" 2>/dev/null | grep -F '\"sid\": \"{session}\"'; echo {LIVE}; \
+         tail -n +$((n + 1)) -F \"$f\" 2>/dev/null | grep --line-buffered -F '\"sid\": \"{session}\"'; }} & read x; kill 0"
     );
     let mut cmd = match crate::api::ssh_prefix(agent) {
         Some(prefix) => {
@@ -142,7 +148,8 @@ pub fn follow(agent: &[String], session: &str, events: Sender<Event>) -> Option<
     let _ = std::thread::Builder::new().name("api-trace".into()).spawn(move || {
         for line in BufReader::new(stdout).lines() {
             let Ok(line) = line else { break };
-            if events.send_blocking(Event::Api(line)).is_err() {
+            let ev = if line == LIVE { Event::ApiLive } else { Event::Api(line) };
+            if events.send_blocking(ev).is_err() {
                 break;
             }
         }
@@ -155,6 +162,7 @@ pub fn follow(agent: &[String], session: &str, events: Sender<Event>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn settings_go_through_the_hermes_beside_the_agent() {
@@ -188,6 +196,39 @@ mod tests {
         assert_eq!(compact_at(0.5, 128_000), 0.75);
         assert_eq!(compact_at(0.9, 128_000), 0.9);
         assert_eq!(compact_at(0.5, 1_000_000), 0.5);
+    }
+
+    #[test]
+    fn the_traces_history_is_listed_before_the_live_mark() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("ac-trace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("plugin-data/api-trace")).unwrap();
+        let file = dir.join("plugin-data/api-trace/events.jsonl");
+        let line = |sid: &str, n: u32| format!("{{\"v\": 1, \"t\": 1.0, \"ev\": \"api_req\", \"sid\": \"{sid}\", \"n\": {n}}}\n");
+        std::fs::write(&file, [line("s1", 1), line("other", 2), line("s1", 3)].concat()).unwrap();
+        // SAFETY: no other test reads HERMES_HOME
+        unsafe { std::env::set_var("HERMES_HOME", &dir) };
+        let (tx, rx) = async_channel::unbounded();
+        let _follower = follow(&["hermes-acp".to_string()], "s1", tx).expect("a follower");
+        let next = || {
+            let until = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < until {
+                if let Ok(e) = rx.try_recv() {
+                    return match e {
+                        Event::Api(l) => format!("api {}", serde_json::from_str::<serde_json::Value>(&l).unwrap()["n"]),
+                        Event::ApiLive => "live".to_string(),
+                        _ => "other".to_string(),
+                    };
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            "nothing".to_string()
+        };
+        assert_eq!([next(), next(), next()], ["api 1", "api 3", "live"]);
+        std::fs::OpenOptions::new().append(true).open(&file).unwrap().write_all(line("s1", 4).as_bytes()).unwrap();
+        assert_eq!(next(), "api 4");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -41,7 +41,8 @@ pub struct Link {
     /// the connections whose `New` it hasn't answered yet, in order (it answers in order)
     opening: VecDeque<u64>,
     /// the connections waiting for folder suggestions, with the input asked
-    folders: Vec<(u64, String)>,
+    /// and the machine there they asked about (empty: its own)
+    folders: Vec<(u64, String, String)>,
     /// the connections waiting for a folder's listing, with the folder
     listings: Vec<(u64, String)>,
     /// traffic panels being filled, by its sid
@@ -155,6 +156,13 @@ pub fn name_of(host: &str) -> String {
     let host = host.rsplit('@').next().unwrap_or(host);
     let name: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || "._-".contains(c) { c } else { '-' }).take(64).collect();
     name.trim_start_matches('-').to_string()
+}
+
+/// The machine a window's `--host` names, as the services call it: `name_of` the host, and empty (this machine's
+/// own) when that is this machine (`own`): `ensure` reaches no machine by that name, so the window would wait for it.
+pub fn window_machine(host: &str, own: &str) -> String {
+    let name = name_of(host);
+    if name == own { String::new() } else { name }
 }
 
 /// The machines reached are asked for their load while a client here wants it (`daemon::want_stats`).
@@ -320,10 +328,10 @@ fn down(service: &Service, name: &str, why: &str) {
         crate::daemon::log(&format!("machine {name}: down ({why})"));
     }
     for c in opening {
-        g.send(c, &FromService::Err { msg: format!("{name} can't be reached ({why}): the session wasn't opened") });
+        g.send(c, &FromService::Err { msg: format!("{name} can't be reached ({why}): {}", crate::proto::NOT_OPENED) });
     }
-    for (c, input) in folders {
-        g.send(c, &FromService::Folders { input, list: vec![], dir: false, machine: name.into() });
+    for (c, input, rest) in folders {
+        g.send(c, &FromService::Folders { input, list: vec![], dir: false, machine: under(name, &rest) });
     }
     for (c, dir) in listings {
         g.send(c, &FromService::Listing { machine: name.into(), dir, folder: None });
@@ -407,11 +415,11 @@ fn from_there(g: &mut Inner, name: &str, msg: FromService) {
                 g.send(c, &FromService::TrafficEnd { sid: format!("{name}/{sid}") });
             }
         }
-        FromService::Folders { input, list, dir, .. } => {
+        FromService::Folders { input, list, dir, machine } => {
             let Some(l) = g.machines.get_mut(name) else { return };
-            let Some(i) = l.folders.iter().position(|(_, asked)| *asked == input) else { return };
-            let (c, _) = l.folders.remove(i);
-            g.send(c, &FromService::Folders { input, list, dir, machine: name.into() });
+            let Some(i) = l.folders.iter().position(|(_, asked, m)| *asked == input && *m == machine) else { return };
+            let (c, ..) = l.folders.remove(i);
+            g.send(c, &FromService::Folders { input, list, dir, machine: under(name, &machine) });
         }
         FromService::Listing { dir, folder, .. } => {
             let Some(l) = g.machines.get_mut(name) else { return };
@@ -441,7 +449,16 @@ fn from_there(g: &mut Inner, name: &str, msg: FromService) {
                 g.send(c, &msg);
             }
         }
-        FromService::Err { msg } => crate::daemon::log(&format!("machine {name} says: {msg}")),
+        FromService::Err { msg } => {
+            crate::daemon::log(&format!("machine {name} says: {msg}"));
+            // a New it passed on failed there (no Opened will come): its window gets the error, and the queue
+            // keeps the others' places
+            if msg.contains(crate::proto::NOT_OPENED)
+                && let Some(c) = g.machines.get_mut(name).and_then(|l| l.opening.pop_front())
+            {
+                g.send(c, &FromService::Err { msg: format!("{name}: {msg}") });
+            }
+        }
         // the machines it reaches itself: not shown here (yet)
         FromService::Machines { .. } => {}
         // a machine's load (its own, or one it reaches): to the clients that want it, under its name here
@@ -555,13 +572,13 @@ pub fn forward(g: &Inner, sid: &str, msg: impl FnOnce(String) -> ToService) -> R
 /// A `New` for the machine `machine` (`NAME` or `NAME/MACHINE` there): sent there, its `Opened` to `client`.
 pub fn open(g: &mut Inner, client: u64, machine: &str, msg: ToService) -> Result<(), String> {
     let (name, rest) = machine.split_once('/').unwrap_or((machine, ""));
-    let l = g.machines.get_mut(name).ok_or_else(|| format!("no machine {name}"))?;
+    let l = g.machines.get_mut(name).ok_or_else(|| format!("no machine {name}: {}", crate::proto::NOT_OPENED))?;
     let msg = match msg {
         ToService::New { agent, cwd, load, title, id, .. } => ToService::New { agent, cwd, load, title, id, machine: rest.into() },
         other => other,
     };
     if !l.send(&msg) {
-        return Err(format!("{name} can't be reached now: the session wasn't opened"));
+        return Err(format!("{name} can't be reached now: {}", crate::proto::NOT_OPENED));
     }
     l.opening.push_back(client);
     Ok(())
@@ -624,7 +641,7 @@ pub fn folders(g: &mut Inner, client: u64, machine: &str, input: String, recent:
     let sent = g.machines.get_mut(name).is_some_and(|l| {
         let ok = l.send(&ToService::Folders { input: input.clone(), recent, machine: rest.into() });
         if ok {
-            l.folders.push((client, input.clone()));
+            l.folders.push((client, input.clone(), rest.to_string()));
         }
         ok
     });
@@ -760,6 +777,58 @@ mod tests {
         assert_eq!(name_of("hp"), "hp");
         assert_eq!(name_of("datnt@cachyos-datnt-ikame.tail78b5e2.ts.net"), "cachyos-datnt-ikame.tail78b5e2.ts.net");
         assert!(plain_name(&name_of("me@[::1]")));
+    }
+
+    #[test]
+    fn the_window_machine_is_the_name_the_services_know() {
+        assert_eq!(window_machine("box", "box"), "", "this machine: the service's own");
+        assert_eq!(window_machine("me@box", "box"), "");
+        assert_eq!(window_machine("me@hp", "box"), "hp");
+        assert_eq!(window_machine("hp:22", "box"), "hp-22");
+        assert_eq!(window_machine("", "box"), "");
+    }
+
+    fn new_on(machine: &str) -> ToService {
+        ToService::New { agent: vec![], cwd: String::new(), load: String::new(), title: String::new(), id: String::new(), machine: machine.into() }
+    }
+
+    #[test]
+    fn every_error_of_a_new_carries_the_mark() {
+        let mut g = Inner::default();
+        let e = open(&mut g, 1, "nobody", new_on("nobody")).unwrap_err();
+        assert!(e.contains(crate::proto::NOT_OPENED), "{e}");
+        let (mut g, ..) = reached(8);
+        g.machines.get_mut("hp").unwrap().tx = None;
+        let e = open(&mut g, 1, "hp", new_on("hp")).unwrap_err();
+        assert!(e.contains(crate::proto::NOT_OPENED), "{e}");
+    }
+
+    #[test]
+    fn a_new_refused_there_is_answered_to_its_window_and_leaves_the_queue() {
+        let (mut g, [r1, r2], sent) = reached(8);
+        open(&mut g, 1, "hp", new_on("hp")).unwrap();
+        open(&mut g, 2, "hp", new_on("hp")).unwrap();
+        assert_eq!(sent.try_iter().count(), 2);
+        from_there(&mut g, "hp", FromService::Err { msg: format!("box can't be reached now: {}", crate::proto::NOT_OPENED) });
+        assert!(matches!(got(&r1), FromService::Err { msg } if msg.contains(crate::proto::NOT_OPENED)));
+        assert!(r2.try_recv().is_err());
+        // the second one's Opened is the second window's
+        from_there(&mut g, "hp", FromService::Opened { sid: "7".into() });
+        assert!(matches!(got(&r2), FromService::Opened { sid } if sid == "hp/7"));
+        // an error that isn't a New's takes nobody off the queue
+        open(&mut g, 1, "hp", new_on("hp")).unwrap();
+        from_there(&mut g, "hp", FromService::Err { msg: "no session x".into() });
+        assert_eq!(g.machines["hp"].opening.len(), 1);
+        assert!(r1.try_recv().is_err());
+    }
+
+    #[test]
+    fn folders_of_a_nested_machine_come_back_under_its_whole_name() {
+        let (mut g, [r1, _], sent) = reached(8);
+        folders(&mut g, 1, "hp/box", "~/a".into(), vec![]);
+        assert_eq!(sent.try_iter().count(), 1);
+        from_there(&mut g, "hp", FromService::Folders { input: "~/a".into(), list: vec![], dir: true, machine: "box".into() });
+        assert!(matches!(got(&r1), FromService::Folders { machine, dir: true, .. } if machine == "hp/box"));
     }
 
     #[test]

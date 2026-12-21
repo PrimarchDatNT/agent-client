@@ -67,17 +67,22 @@ pub struct Turn {
     off: bool,
     /// no limits for the next turn (`ToService::Guard`)
     pub off_next: bool,
+    /// prompts sent whose turn hasn't ended: a prompt sent while a turn runs ends two turns, the older first
+    open: u32,
+    /// the trace has caught up with the end of the file it had when it was first read (`Event::ApiLive`): what
+    /// came before is history (Hermes's trace is read from its start), not a turn's calls. Kept across turns.
+    live: bool,
 }
 
 impl Turn {
     /// A prompt went to the agent.
     pub fn begin(&mut self, limits: Limits, now: Instant) {
-        *self = Turn { started: Some(now), limits, off: std::mem::take(&mut self.off_next), ..Default::default() };
+        *self = Turn { started: Some(now), limits, off: std::mem::take(&mut self.off_next), open: self.open + 1, live: self.live, ..Default::default() };
     }
 
     /// A line of the API trace: a request counts, a response's input tokens add up.
     pub fn api(&mut self, line: &str) {
-        if self.started.is_none() {
+        if self.started.is_none() || !self.live {
             return;
         }
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
@@ -93,7 +98,22 @@ impl Turn {
         }
     }
 
+    /// The trace's history has been read: its lines from now on are the agent's live ones.
+    pub fn trace_live(&mut self) {
+        self.live = true;
+    }
+
+    /// A turn ended. With a newer prompt's turn still running, it goes on.
     pub fn end(&mut self) {
+        self.open = self.open.saturating_sub(1);
+        if self.open == 0 {
+            self.started = None;
+        }
+    }
+
+    /// The session ended: no turn runs.
+    pub fn close(&mut self) {
+        self.open = 0;
         self.started = None;
     }
 
@@ -158,6 +178,7 @@ mod tests {
     fn a_turn_stops_once_at_the_first_limit_it_passes() {
         let t0 = Instant::now();
         let mut t = Turn::default();
+        t.trace_live();
         t.begin(Limits { api_calls: 3, tokens: 1_000_000, minutes: 60.0 }, t0);
         for _ in 0..2 {
             t.api(req());
@@ -178,9 +199,51 @@ mod tests {
     }
 
     #[test]
+    fn calls_traced_before_the_trace_is_live_are_not_a_turns() {
+        let t0 = Instant::now();
+        let mut t = Turn::default();
+        t.begin(Limits { api_calls: 2, tokens: 0, minutes: 0.0 }, t0);
+        // the trace replayed from its start, the prompt already sent
+        for _ in 0..3 {
+            t.api(req());
+            t.api(&res(5));
+        }
+        assert_eq!((t.calls, t.tokens, t.over(t0)), (0, 0, None));
+        t.trace_live();
+        t.api(req());
+        t.api(req());
+        assert!(t.over(t0).is_some());
+        // it stays live for the next turn
+        t.end();
+        t.begin(Limits { api_calls: 1, tokens: 0, minutes: 0.0 }, t0);
+        t.api(req());
+        assert!(t.over(t0).is_some());
+    }
+
+    #[test]
+    fn a_turn_ending_after_a_newer_prompt_leaves_the_newer_one_guarded() {
+        let t0 = Instant::now();
+        let limits = Limits { api_calls: 1, tokens: 0, minutes: 0.0 };
+        let mut t = Turn::default();
+        t.trace_live();
+        t.begin(limits, t0);
+        // sent while the first runs: the first's end comes after
+        t.begin(limits, t0);
+        t.end();
+        t.api(req());
+        assert!(t.over(t0).is_some(), "the second turn is still guarded");
+        t.end();
+        t.api(req());
+        t.begin(limits, t0);
+        t.close();
+        assert_eq!(t.over(t0), None, "the session's end ends it");
+    }
+
+    #[test]
     fn minutes_count_for_any_agent_and_a_turn_without_limits_runs_on() {
         let t0 = Instant::now();
         let mut t = Turn::default();
+        t.trace_live();
         t.begin(Limits { api_calls: 0, tokens: 0, minutes: 0.5 }, t0);
         assert_eq!(t.over(t0 + Duration::from_secs(29)), None);
         assert_eq!(t.over(t0 + Duration::from_secs(31)).as_deref(), Some("0.5 minutes in this turn (the limit is 0.5 minutes)"));

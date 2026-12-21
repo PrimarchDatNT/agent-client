@@ -19,6 +19,10 @@ use crate::acp::Event;
 /// One more for each message added.
 pub const VERSION: u32 = 8;
 
+/// What every `Err` for a `New` that couldn't be sent ends with: the window and the services passing a `New` on
+/// tell it from other errors by it (a `New` that failed gets no `Opened`).
+pub const NOT_OPENED: &str = "the session wasn't opened";
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(tag = "t")]
 pub enum ToService {

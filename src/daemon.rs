@@ -294,8 +294,9 @@ impl Inner {
                 }
             }
             Event::Api(line) => s.turn.api(line),
+            Event::ApiLive => s.turn.trace_live(),
             Event::Closed(why) => {
-                s.turn.end();
+                s.turn.close();
                 i.status = Status::Closed;
                 i.closed = why.clone();
                 s.commands = None;
@@ -669,11 +670,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 s.turn.off_next = off;
             }
         }
-        ToService::Prompt { sid, text } => {
-            let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) else { return };
-            g.record(&sid, Event::Prompt(text.clone()));
-            let _ = tx.try_send(acp::Command::Prompt(text));
-        }
+        ToService::Prompt { sid, text } => send_prompt(&mut g, &sid, text),
         ToService::Cancel { sid } => {
             if let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) {
                 let _ = tx.try_send(acp::Command::Cancel);
@@ -792,6 +789,15 @@ fn handle(service: &Service, client: u64, msg: ToService) {
 }
 
 /// A session another machine's service holds, mirrored here.
+/// A prompt to the session's agent, logged (and its turn begun) only once it is on its way: one that can't be sent
+/// gets no TurnEnded, and the guard would count that turn as running until the session ends.
+fn send_prompt(g: &mut Inner, sid: &str, text: String) {
+    let Some(tx) = g.sessions.get(sid).and_then(|s| s.commands.clone()) else { return };
+    if tx.try_send(acp::Command::Prompt(text.clone())).is_ok() {
+        g.record(sid, Event::Prompt(text));
+    }
+}
+
 fn is_mirror(g: &Inner, sid: &str) -> bool {
     g.sessions.get(sid).is_some_and(|s| s.remote.is_some())
 }
@@ -841,6 +847,19 @@ mod tests {
     fn session(inner: &mut Inner, sid: &str) {
         let info = SessionInfo { sid: sid.into(), kind: "claude".into(), caps: Some(Kind::Claude.caps()), ..Default::default() };
         inner.sessions.insert(sid.into(), Session { info, log: Log::memory(), commands: None, watchers: HashSet::new(), pending: HashSet::new(), remote: None, turn: Default::default() });
+    }
+
+    #[test]
+    fn a_prompt_that_cant_be_sent_begins_no_turn() {
+        let mut inner = Inner::default();
+        session(&mut inner, "s");
+        let (tx, rx) = async_channel::bounded(1);
+        inner.sessions.get_mut("s").unwrap().commands = Some(tx);
+        send_prompt(&mut inner, "s", "one".into());
+        assert_eq!(inner.sessions["s"].info.prompts, 1);
+        drop(rx);
+        send_prompt(&mut inner, "s", "two".into());
+        assert_eq!(inner.sessions["s"].info.prompts, 1, "the agent never got it");
     }
 
     #[test]

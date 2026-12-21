@@ -864,6 +864,7 @@ impl ChatView {
                 self.stopping = true;
                 self.guarded = Some(why);
             }
+            Event::ApiLive => {}
             Event::Api(line) => {
                 let follow = self.tree_at_bottom();
                 if let Some(c) = self.api.apply(&line) {

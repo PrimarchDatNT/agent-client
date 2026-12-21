@@ -85,6 +85,9 @@ pub struct Hub {
     folders: HashMap<String, Option<Arc<Folder>>>,
     /// a New sent from here: its Opened selects the session
     asked_new: bool,
+    /// A closed session continued as a new one (`continue_session`): the old one is closed once the new one is
+    /// up, so its history stays if the agent can't load it
+    continuing: Option<Continuing>,
     /// The past session whose New is on its way (`open_past`), and the sessions past ones were opened as: a
     /// second click while it loads (seconds, on another machine) selects it instead of opening it again.
     past_pending: Option<String>,
@@ -256,6 +259,7 @@ impl Hub {
             drafts: HashMap::new(),
             folders: HashMap::new(),
             asked_new: false,
+            continuing: None,
             past_pending: None,
             past_sids: HashMap::new(),
             shown: None,
@@ -325,6 +329,7 @@ impl Hub {
             drafts: HashMap::new(),
             folders: folders.into_iter().map(|(machine, cwd, f)| (folder_key(&machine, &cwd), Some(Arc::new(f)))).collect(),
             asked_new: false,
+            continuing: None,
             past_pending: None,
             past_sids: HashMap::new(),
             shown: None,
@@ -458,6 +463,9 @@ impl Hub {
     /// A new session of one of `machine`'s agents (`AgentDef::id`; none: the window's own), in `cwd` (`~` is
     /// the home there).
     pub fn start(&mut self, machine: &str, agent_id: &str, cwd: &str, cx: &mut Context<Self>) {
+        if !ask_new(&mut self.asked_new) {
+            return;
+        }
         let agent = self.agents_of(machine).into_iter().find(|d| d.id == agent_id).map_or_else(|| self.own_agent(), |d| d.command);
         // a service before v5 knows no `~`: the home, when a listed folder told it
         // a new session, not a past one
@@ -468,7 +476,6 @@ impl Hub {
         {
             cwd = crate::agents::expand(&cwd, std::path::Path::new(&home));
         }
-        self.asked_new = true;
         self.send(ToService::New { agent, cwd, load: String::new(), title: String::new(), id: agent_id.to_string(), machine: machine.to_string() });
         cx.notify();
     }
@@ -513,13 +520,12 @@ impl Hub {
             self.select(&sid, cx);
             return;
         }
-        // asked a moment ago: not opened yet
-        if self.asked_new && self.past_pending.as_deref() == Some(past.id.as_str()) {
+        // not opened yet (a click on the same one again included)
+        if !ask_new(&mut self.asked_new) {
             return;
         }
         self.past_pending = Some(past.id.clone());
         let (agent, id, machine) = self.past.get(key).map_or_else(|| (self.own_agent(), String::new(), self.machine.clone()), |p| (p.command.clone(), p.agent_id.clone(), p.machine.clone()));
-        self.asked_new = true;
         self.send(ToService::New { agent, cwd: past.cwd.clone(), load: past.id.clone(), title: past.title.clone(), id, machine });
         cx.notify();
     }
@@ -603,9 +609,11 @@ impl Hub {
     /// history of it (ACP `session/load`), in a new session that takes its place.
     pub fn continue_session(&mut self, sid: &str, cx: &mut Context<Self>) {
         let Some(info) = self.sessions.iter().find(|s| s.sid == sid && !s.acp.is_empty()).cloned() else { return };
-        self.asked_new = true;
+        if !ask_new(&mut self.asked_new) {
+            return;
+        }
+        self.continuing = Some(Continuing { old: sid.to_string(), new: None });
         self.send(ToService::New { agent: info.agent, cwd: info.cwd, load: info.acp, title: info.title, id: info.agent_id, machine: info.machine });
-        self.send(ToService::Close { sid: sid.to_string() });
         cx.notify();
     }
 
@@ -627,6 +635,10 @@ impl Hub {
             Incoming::Down(why) => {
                 self.out = None;
                 self.conn = Conn::Down(why);
+                // a New sent on the link that went has no answer coming
+                self.asked_new = false;
+                self.continuing = None;
+                self.past_pending = None;
             }
             Incoming::Msg(FromService::Hello { version, agents, name, machines, .. }) => {
                 self.service_version = version;
@@ -710,10 +722,20 @@ impl Hub {
                     crate::notify::set_badge(waiting);
                 }
                 self.sessions = list;
+                if let Some(c) = self.continuing.take() {
+                    match c.step(&self.sessions) {
+                        Step::Wait => self.continuing = Some(c),
+                        Step::CloseOld => self.send(ToService::Close { sid: c.old }),
+                        Step::Keep => {}
+                    }
+                }
                 self.want_history(false);
             }
             Incoming::Msg(FromService::Opened { sid }) => {
                 if std::mem::take(&mut self.asked_new) {
+                    if let Some(c) = self.continuing.as_mut() {
+                        c.new = Some(sid.clone());
+                    }
                     if let Some(id) = self.past_pending.take() {
                         self.past_sids.insert(id, sid.clone());
                     }
@@ -795,8 +817,9 @@ impl Hub {
             Incoming::Msg(FromService::Err { msg }) => {
                 eprintln!("agent-client: the service says: {msg}");
                 // a New it couldn't send (its machine is down) gets no Opened
-                if msg.contains("wasn't opened") {
+                if msg.contains(crate::proto::NOT_OPENED) {
                     self.asked_new = false;
+                    self.continuing = None;
                     self.past_pending = None;
                 }
             }
@@ -933,6 +956,36 @@ impl Render for Hub {
 // ---------------------------------------------------------------------------------------------- the connection
 
 /// A key of `Hub::folders`: a path on a machine.
+/// One New at a time: its `Opened` is what the window waits for, and what it selects. False when one is out.
+fn ask_new(asked_new: &mut bool) -> bool {
+    !std::mem::replace(asked_new, true)
+}
+
+/// A closed session being continued: `old` is closed when `new` (its `Opened`) is up. Closing it deletes its log.
+struct Continuing {
+    old: String,
+    new: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    Wait,
+    CloseOld,
+    /// the new one failed: the old one and its history stay
+    Keep,
+}
+
+impl Continuing {
+    /// What the list says now: the agent loaded the session (it is Ready or past it), or it didn't (Closed).
+    fn step(&self, list: &[SessionInfo]) -> Step {
+        match self.new.as_ref().and_then(|n| list.iter().find(|s| &s.sid == n)).map(|s| s.status) {
+            None | Some(Status::Starting) => Step::Wait,
+            Some(Status::Closed) => Step::Keep,
+            Some(_) => Step::CloseOld,
+        }
+    }
+}
+
 fn folder_key(machine: &str, cwd: &str) -> String {
     format!("{machine}\n{cwd}")
 }
@@ -974,4 +1027,35 @@ fn connection(events: async_channel::Sender<Incoming>) {
         }
     }
     let _ = events.send_blocking(Incoming::Down(why));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(sid: &str, status: Status) -> SessionInfo {
+        SessionInfo { sid: sid.into(), status, ..Default::default() }
+    }
+
+    #[test]
+    fn a_new_waits_for_the_one_out() {
+        let mut asked = false;
+        assert!(ask_new(&mut asked));
+        assert!(!ask_new(&mut asked), "a second New while the first is unanswered");
+        asked = false;
+        assert!(ask_new(&mut asked));
+    }
+
+    #[test]
+    fn a_continued_session_is_closed_only_once_the_new_one_is_up() {
+        let mut c = Continuing { old: "a".into(), new: None };
+        let closed = info("a", Status::Closed);
+        assert_eq!(c.step(&[closed.clone()]), Step::Wait, "no Opened yet");
+        c.new = Some("b".into());
+        assert_eq!(c.step(&[closed.clone()]), Step::Wait, "not in the list yet");
+        assert_eq!(c.step(&[closed.clone(), info("b", Status::Starting)]), Step::Wait, "the agent is loading it");
+        assert_eq!(c.step(&[closed.clone(), info("b", Status::Ready)]), Step::CloseOld);
+        // the agent couldn't load it: the old one keeps its history
+        assert_eq!(c.step(&[closed, info("b", Status::Closed)]), Step::Keep);
+    }
 }
