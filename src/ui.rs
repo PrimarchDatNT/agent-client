@@ -2180,17 +2180,17 @@ impl ChatView {
                     .mx(px(16.))
                     .mb(px(12.))
                     .rounded(px(8.))
-                    .border_1()
+                    .border_2()
                     .border_color(c(ACCENT))
                     .child(
                         h_flex()
                             .px(px(10.))
-                            .pt(px(7.))
-                            .pb(px(3.))
+                            .pt(px(11.))
+                            .pb(px(7.))
                             .gap(px(8.))
                             .items_start()
                             .text_size(px(term_size()))
-                            .child(div().pt(px(3.)).text_color(c(TERM_DIM)).child(">"))
+                            .child(div().pt(px(4.)).text_color(c(TERM_DIM)).child(">"))
                             .child(div().flex_1().min_w_0().font_family(fonts.mono.clone()).text_color(c(term_fg())).child(gpui_component::Sizable::with_size(Textarea::new(&self.input).appearance(false), gpui_component::Size::Large))),
                     )
                     .child(self.composer_bar(cx)),

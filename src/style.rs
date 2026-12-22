@@ -57,8 +57,18 @@ pub fn term_fg() -> u32 {
     TERM_FG_NOW.load(Relaxed)
 }
 
-/// The chat's font size: claude-sessions' terminal `font-size` (points, as Ghostty's; logical px), else Ghostty's.
+/// How much smaller than the terminal's `font-size` the chat's text is: GPUI's text at Claude Sessions' size looked
+/// too big beside its terminal (the user, 12-22: 17 → 16).
+const CHAT_SMALLER: f32 = 1.;
+
+/// The chat's font size: claude-sessions' terminal `font-size` (points, as Ghostty's; logical px), else Ghostty's,
+/// less [`CHAT_SMALLER`].
 pub fn term_size() -> f32 {
+    (terminal_size() - CHAT_SMALLER).max(8.)
+}
+
+/// The terminal's `font-size` as read.
+fn terminal_size() -> f32 {
     f32::from_bits(TERM_SIZE_NOW.load(Relaxed))
 }
 
@@ -154,7 +164,7 @@ pub fn reload_terminal(cx: &mut App) -> bool {
     let error = look.as_ref().err().map(|e| format!("terminal.toml: {e} (the chat's look stays as it was)"));
     let error_changed = std::mem::replace(&mut seen.error, error) != seen.error;
     let Ok(look) = look else { return error_changed };
-    if look == (Look { bg: term_bg(), fg: term_fg(), size: term_size() }) {
+    if look == (Look { bg: term_bg(), fg: term_fg(), size: terminal_size() }) {
         return error_changed;
     }
     TERM_BG_NOW.store(look.bg, Relaxed);
