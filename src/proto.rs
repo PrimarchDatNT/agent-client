@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::acp::Event;
 
-/// One more for each message added.
-pub const VERSION: u32 = 8;
+/// One more for each message added, or each change a window must know a service has: v9, a Claude agent's
+/// list keeps its own sessions (`Kind::own_past`), so HISTORY asks every agent (`Hub::want_history`).
+pub const VERSION: u32 = 9;
 
 /// What every `Err` for a `New` that couldn't be sent ends with: the window and the services passing a `New` on
 /// tell it from other errors by it (a `New` that failed gets no `Opened`).

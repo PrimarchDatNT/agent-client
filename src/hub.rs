@@ -414,8 +414,11 @@ impl Hub {
             let caps = Caps { list: true, ..crate::agents::Kind::of(&d.kind).caps() };
             want.push((self.machine.clone(), d, caps));
         }
-        // the service's own machine and every one it reaches (`asks_of` skips one that is down)
-        let machines: Vec<(String, Vec<AgentDef>)> = std::iter::once((String::new(), self.agents.clone())).chain(self.machines.iter().map(|m| (m.name.clone(), m.agents.clone()))).collect();
+        // the service's own machine and every one it reaches (`asks_of` skips one that is down), once its
+        // service keeps each Claude agent's own sessions (v9): an older one lists them all under every one
+        let own = (self.service_version >= 9).then(|| (String::new(), self.agents.clone()));
+        let others = self.machines.iter().filter(|m| m.version >= 9).map(|m| (m.name.clone(), m.agents.clone()));
+        let machines: Vec<(String, Vec<AgentDef>)> = own.into_iter().chain(others).collect();
         want.extend(crate::agents::unopened_listers(&machines));
         for s in &self.sessions {
             want.push((s.machine.clone(), AgentDef { id: s.agent_id.clone(), label: s.label(), kind: s.kind.clone(), command: s.agent.clone() }, s.caps()));
