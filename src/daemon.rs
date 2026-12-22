@@ -585,6 +585,12 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                 .name(format!("session {sid}"))
                 .spawn(move || {
                     while let Ok(ev) = ev_rx.recv_blocking() {
+                        // its sessions as it lists them, but another agent's of the same store (`Kind::own_past`),
+                        // read here, off the lock
+                        let ev = match ev {
+                            Event::Past { list, error } => Event::Past { list: kind.own_past(&agents::list().0, &agent, list), error },
+                            ev => ev,
+                        };
                         let (closed, ready) = (matches!(ev, Event::Closed(_)), matches!(ev, Event::Ready { .. }));
                         service.lock().record(&sid, ev);
                         if closed {
@@ -737,8 +743,8 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             let (def, kind) = pick_agent(&id, agent.clone());
             // off the lock: the agent takes a second or more to start
             std::thread::spawn(move || {
-                let (caps, list, error) = match acp::once(def.command, acp::Once::List) {
-                    Ok(((list, load, delete), past)) => (agents::with_acp(kind.caps(), list, load, delete), past, String::new()),
+                let (caps, list, error) = match acp::once(def.command.clone(), acp::Once::List) {
+                    Ok(((list, load, delete), past)) => (agents::with_acp(kind.caps(), list, load, delete), kind.own_past(&agents::list().0, &def.command, past), String::new()),
                     Err(e) => (kind.caps(), vec![], e),
                 };
                 let _ = tx.send(line(&FromService::PastOf { machine: String::new(), id, agent, caps, list, error }));

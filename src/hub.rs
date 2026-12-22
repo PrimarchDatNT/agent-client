@@ -400,8 +400,9 @@ impl Hub {
     }
 
     /// The past sessions of every agent HISTORY shows that has no session open to list them through: the
-    /// window's own, and those of the closed sessions. Each is asked of its machine's service, which runs the
-    /// agent for that alone (`ToService::PastOf`): once, unless `force`d (HISTORY's Refresh).
+    /// window's own, every machine's that list from their store (`agents::unopened_listers`: Hermes, Claude
+    /// Code), and those of the closed sessions. Each is asked of its machine's service, which runs the agent for
+    /// that alone (`ToService::PastOf`): once, unless `force`d (HISTORY's Refresh).
     pub fn want_history(&mut self, force: bool) {
         const EVERY: Duration = Duration::from_secs(30);
         let mut want: Vec<(String, AgentDef, Caps)> = vec![];
@@ -413,6 +414,9 @@ impl Hub {
             let caps = Caps { list: true, ..crate::agents::Kind::of(&d.kind).caps() };
             want.push((self.machine.clone(), d, caps));
         }
+        // the service's own machine and every one it reaches (`asks_of` skips one that is down)
+        let machines: Vec<(String, Vec<AgentDef>)> = std::iter::once((String::new(), self.agents.clone())).chain(self.machines.iter().map(|m| (m.name.clone(), m.agents.clone()))).collect();
+        want.extend(crate::agents::unopened_listers(&machines));
         for s in &self.sessions {
             want.push((s.machine.clone(), AgentDef { id: s.agent_id.clone(), label: s.label(), kind: s.kind.clone(), command: s.agent.clone() }, s.caps()));
         }
@@ -1050,9 +1054,9 @@ mod tests {
     fn a_continued_session_is_closed_only_once_the_new_one_is_up() {
         let mut c = Continuing { old: "a".into(), new: None };
         let closed = info("a", Status::Closed);
-        assert_eq!(c.step(&[closed.clone()]), Step::Wait, "no Opened yet");
+        assert_eq!(c.step(std::slice::from_ref(&closed)), Step::Wait, "no Opened yet");
         c.new = Some("b".into());
-        assert_eq!(c.step(&[closed.clone()]), Step::Wait, "not in the list yet");
+        assert_eq!(c.step(std::slice::from_ref(&closed)), Step::Wait, "not in the list yet");
         assert_eq!(c.step(&[closed.clone(), info("b", Status::Starting)]), Step::Wait, "the agent is loading it");
         assert_eq!(c.step(&[closed.clone(), info("b", Status::Ready)]), Step::CloseOld);
         // the agent couldn't load it: the old one keeps its history

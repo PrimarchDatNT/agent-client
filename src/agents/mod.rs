@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::acp::PastSession;
 use crate::proto::{AgentDef, Caps};
 
 pub mod claude;
@@ -144,6 +145,47 @@ impl Kind {
             _ => listed == acp,
         }
     }
+
+    /// Whether HISTORY lists its sessions with none of them open, started for that alone: Hermes and Claude Code
+    /// read their store. Not OpenClaw, whose bridge needs its gateway (one that isn't up may be started by it),
+    /// nor an agent with no driver, which may do anything when started.
+    pub fn lists_unopened(self) -> bool {
+        matches!(self, Kind::Hermes | Kind::Claude)
+    }
+
+    /// The sessions of `list` (as the agent run by `command` listed them) that are its own. Every Claude agent of
+    /// a machine lists the same store (`~/.claude/projects`): where `agents` has more than one, one run through
+    /// a program before the adapter (claude-local) keeps those sent to a custom endpoint, the adapter run as it
+    /// is the others (`claude::custom_endpoint`), so that each shows once and opens on the model it ran on.
+    pub fn own_past(self, agents: &[AgentDef], command: &[String], list: Vec<PastSession>) -> Vec<PastSession> {
+        self.own_past_by(agents, command, list, |s| claude::custom_endpoint(&s.cwd, &s.id))
+    }
+
+    fn own_past_by(self, agents: &[AgentDef], command: &[String], list: Vec<PastSession>, custom: impl Fn(&PastSession) -> bool) -> Vec<PastSession> {
+        // another machine's store (`ssh HOST …`) is read there
+        let here = |c: &[String]| crate::api::ssh_prefix(c).is_none();
+        let shared = agents.iter().filter(|d| Kind::of(&d.kind) == Kind::Claude && here(&d.command)).count() > 1;
+        if self != Kind::Claude || !here(command) || !shared {
+            return list;
+        }
+        let proxied = !claude::is_adapter(command);
+        list.into_iter().filter(|s| custom(s) == proxied).collect()
+    }
+}
+
+/// The agents HISTORY asks for their sessions while none is open (`Kind::lists_unopened`), on each machine
+/// (`""`: the service's own), as listing ones: their `initialize` says whether they do.
+pub fn unopened_listers(machines: &[(String, Vec<AgentDef>)]) -> Vec<(String, AgentDef, Caps)> {
+    let mut out = vec![];
+    for (machine, agents) in machines {
+        for d in agents {
+            let kind = Kind::of(&d.kind);
+            if kind.lists_unopened() {
+                out.push((machine.clone(), d.clone(), Caps { list: true, ..kind.caps() }));
+            }
+        }
+    }
+    out
 }
 
 /// See `Kind::beside`.
@@ -311,6 +353,48 @@ mod tests {
 
     fn words(s: &str) -> Vec<String> {
         s.split_whitespace().map(String::from).collect()
+    }
+
+    fn def(id: &str, kind: &str, command: &str) -> AgentDef {
+        AgentDef { id: id.into(), label: id.into(), kind: kind.into(), command: words(command) }
+    }
+
+    fn past(id: &str) -> PastSession {
+        PastSession { id: id.into(), cwd: "/Users/me".into(), ..Default::default() }
+    }
+
+    /// Claude Code and Claude Code · Qwen4 list the same store: each keeps its own, by where the session went.
+    #[test]
+    fn claude_agents_sharing_a_store_list_each_their_own() {
+        let claude = def("claude", "claude", "/opt/homebrew/bin/claude-agent-acp");
+        let qwen = def("claude-qwen4", "claude", "/Users/me/.local/bin/claude-local -- /opt/homebrew/bin/claude-agent-acp");
+        let hermes = def("hermes", "hermes", "/Users/me/.local/bin/hermes-acp");
+        let list = || vec![past("on-claude"), past("on-qwen"), past("new")];
+        let custom = |s: &PastSession| s.id == "on-qwen";
+        let ids = |l: Vec<PastSession>| l.into_iter().map(|s| s.id).collect::<Vec<_>>();
+        let both = [hermes.clone(), claude.clone(), qwen.clone()];
+        assert_eq!(ids(Kind::Claude.own_past_by(&both, &claude.command, list(), custom)), ["on-claude", "new"]);
+        assert_eq!(ids(Kind::Claude.own_past_by(&both, &qwen.command, list(), custom)), ["on-qwen"]);
+        // alone, an agent lists them all: none would show otherwise
+        assert_eq!(ids(Kind::Claude.own_past_by(&[hermes.clone(), claude.clone()], &claude.command, list(), custom)).len(), 3);
+        assert_eq!(ids(Kind::Claude.own_past_by(std::slice::from_ref(&qwen), &qwen.command, list(), custom)).len(), 3);
+        // another machine's Claude has its own store; Hermes has one of its own
+        let far = def("claude-hp", "claude", "ssh -T hp claude-agent-acp");
+        assert_eq!(ids(Kind::Claude.own_past_by(&[claude.clone(), far.clone()], &far.command, list(), custom)).len(), 3);
+        assert_eq!(ids(Kind::Claude.own_past_by(&[claude, far], &words("/opt/homebrew/bin/claude-agent-acp"), list(), custom)).len(), 3);
+        assert_eq!(ids(Kind::Hermes.own_past_by(&both, &hermes.command, list(), custom)).len(), 3);
+    }
+
+    /// HISTORY asks Hermes and Claude Code on every machine, never OpenClaw (its gateway) nor an unknown agent.
+    #[test]
+    fn history_asks_the_agents_that_list_from_their_store() {
+        let machines = vec![
+            (String::new(), vec![def("hermes", "hermes", "hermes-acp"), def("claude", "claude", "claude-agent-acp"), def("claude-qwen4", "claude", "claude-local -- claude-agent-acp")]),
+            ("hp".to_string(), vec![def("hermes", "hermes", "hermes-acp"), def("openclaw", "openclaw", "openclaw acp"), def("mine", "", "my-agent")]),
+        ];
+        let asked: Vec<(String, String, bool)> = unopened_listers(&machines).into_iter().map(|(m, d, caps)| (m, d.id, caps.list)).collect();
+        let want = [("", "hermes"), ("", "claude"), ("", "claude-qwen4"), ("hp", "hermes")].map(|(m, id)| (m.to_string(), id.to_string(), true));
+        assert_eq!(asked, want);
     }
 
     #[test]
