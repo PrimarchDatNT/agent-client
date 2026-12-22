@@ -30,7 +30,8 @@ tools that ran. The raw ACP traffic is there too.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons. Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
-  (below). Its other tab is the session's **trajectory** (below).
+  (below). Its other tab is the session's **trajectory** (below). Replies, prompts, unfolded thinking and a tool's
+  whole output can be selected with the mouse; the right-click menu's Copy (or ⌘C, Ctrl+C) copies the selection.
 - **Right, the inspector:** opens for the call (or the traffic) picked in the tree, or the record picked in the
   trajectory, on tabs.
 
@@ -280,7 +281,7 @@ Enter sends, Shift+Enter starts a new line, Esc stops the turn.
 | `--agent ID` | new sessions run this agent of the service's (`hermes`, `claude`, `openclaw`, or an id from `agents.toml`) |
 | `--no-api-trace` | don't follow the model API trace (see below) |
 | `--probe PROMPT [--allow] [--trace FILE]` | no window: send one prompt and print every event; with `--trace`, write the raw JSON-RPC lines (and the API trace) to FILE. Permission requests are cancelled unless `--allow` |
-| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG, a step `key:cmd-k` presses a key, `find:TEXT` types in ⌘K's field; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog; `SHOT_MACHINES=1` sessions on two machines; `SHOT_HOST=HOST` the machine of `SHOT_LIVE`'s sessions) |
+| `--shot OUT.png [--replay FILE]` | build with `--features shot`: render the window headless into a PNG, from a `--trace` file or made-up data (`SHOT_SESSIONS=1`: three sessions; `SHOT_LIVE=1`: this machine's real service; `SHOT_TRAJ=1`: the Trajectory tab, `SHOT_PICK=N` its Nth record (or the first whose label has that text) opened on tab `SHOT_TAB=N`, `SHOT_NOTOOLS=1` tool runs hidden; `SHOT_CLICK=X,Y[;X,Y…]` clicks there before the PNG, a step `key:cmd-k` presses a key, `find:TEXT` types in ⌘K's field, `drag:X,Y-X,Y` drags the left button (a selection), `right:X,Y` right-clicks; `SHOT_CLIPBOARD=1` prints what was copied; `SHOT_AGENT=CMD` the agent of `SHOT_LIVE`'s new sessions; `SHOT_HISTORY=1` two agents' past sessions; `SHOT_NEW=FOLDER` the new-session dialog; `SHOT_MACHINES=1` sessions on two machines; `SHOT_HOST=HOST` the machine of `SHOT_LIVE`'s sessions) |
 | `daemon` | the agent service (the window starts it) |
 | `attach` | stdin and stdout joined to this machine's service, starting it if needed (what another machine's service runs over ssh) |
 

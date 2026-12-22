@@ -12,6 +12,9 @@ description = "A small native chat client for ACP agents (Hermes first), with th
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
 gpui-component = "=0.13.0"
+# the window's text selection (what the chat's right-click Copy copies) and selectable plain text: gpui-component's
+# own base, same version
+gpui-base = "=0.13.0"
 agent-client-protocol = { version = "5.6.1", features = ["process"] }
 async-channel = "2"
 futures = "0.3"

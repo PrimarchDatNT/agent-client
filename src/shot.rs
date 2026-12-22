@@ -70,6 +70,8 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     let secs = |var, default| std::env::var(var).ok().and_then(|s| s.parse().ok()).unwrap_or(default);
     let live_mode = std::env::var_os("SHOT_LIVE").is_some();
     live(&mut cx, win.into(), if live_mode { secs("SHOT_WAIT", 5.) } else { 0.2 });
+    // a step `drag:X,Y-X,Y` drags the left button from one point to the other (a text selection), `right:X,Y` clicks
+    // the right button there (a context menu);
     // a step `mark:TEXT` puts TEXT in the new-session dialog's folder field as an input method composing it does;
     // `key:STROKE` presses a key the way the platform does (cmd-k, down, enter); `find:TEXT` puts TEXT in ⌘K's field
     for step in std::env::var("SHOT_CLICK").unwrap_or_default().split(';') {
@@ -88,6 +90,10 @@ pub fn run(out: &Path, replay: Option<&Path>) {
             if let Some(view) = view {
                 let _ = cx.update_window(win.into(), |_, window, cx| view.update(cx, |v, cx| v.mark_folder_for_shot(text, window, cx)));
             }
+        } else if let Some((a, b)) = step.strip_prefix("drag:").and_then(|r| r.split_once('-')).and_then(|(a, b)| Some((point(a)?, point(b)?))) {
+            drag(&mut cx, win.into(), a, b);
+        } else if let Some(at) = step.strip_prefix("right:").and_then(point) {
+            right_click(&mut cx, win.into(), at);
         } else if let Some(at) = point(step) {
             click(&mut cx, win.into(), at);
         } else {
@@ -113,6 +119,11 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     }
     cx.capture_screenshot(win.into()).expect("capture").save(out).expect("png");
     println!("{}", out.display());
+    // SHOT_CLIPBOARD=1: what the steps put on the clipboard (a menu's Copy)
+    if std::env::var_os("SHOT_CLIPBOARD").is_some() {
+        let text = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+        println!("clipboard: {text:?}");
+    }
 }
 
 /// The window drawn as it goes for `secs` seconds, the service's messages coming in.
@@ -146,6 +157,40 @@ fn click(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, at: gpui
         window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
         window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: at, modifiers: m, click_count: 1, first_mouse: false }), cx);
         window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: at, modifiers: m, click_count: 1 }), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// The left button dragged from `a` to `b` in a few moves, as a selection by mouse.
+fn drag(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, a: gpui::Point<gpui::Pixels>, b: gpui::Point<gpui::Pixels>) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let m = Modifiers::default();
+    let _ = cx.update_window(win, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: a, pressed_button: None, modifiers: m }), cx);
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: a, modifiers: m, click_count: 1, first_mouse: false }), cx);
+    });
+    cx.run_until_parked();
+    for k in 1..=4 {
+        let at = a + (b - a) * (k as f32 / 4.);
+        let _ = cx.update_window(win, |_, window, cx| {
+            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: Some(MouseButton::Left), modifiers: m }), cx);
+        });
+        cx.run_until_parked();
+    }
+    let _ = cx.update_window(win, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: b, modifiers: m, click_count: 1 }), cx);
+    });
+    cx.run_until_parked();
+}
+
+/// A right click at `at`: move, down, up.
+fn right_click(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, at: gpui::Point<gpui::Pixels>) {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput};
+    let m = Modifiers::default();
+    let _ = cx.update_window(win, |_, window, cx| {
+        window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+        window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position: at, modifiers: m, click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position: at, modifiers: m, click_count: 1 }), cx);
     });
     cx.run_until_parked();
 }

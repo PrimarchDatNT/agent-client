@@ -17,7 +17,9 @@ use gpui::{
 };
 use std::sync::Arc;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::text::TextView;
+use gpui_base::{SelectableText, TextSelection};
 use gpui_component::{h_flex, h_resizable, resizable_panel, v_flex};
 
 use crate::acp::{Dir, Event, PastSession};
@@ -2141,7 +2143,17 @@ impl ChatView {
             .text_size(px(13.))
             .child(self.pane_tabs(cx))
             .child(match self.pane {
-                Pane::Chat => div().flex_1().min_h_0().pl(px(22.)).pr(px(18.)).pt(px(12.)).text_size(px(term_size())).text_color(c(term_fg())).child(chat).into_any_element(),
+                Pane::Chat => div()
+                    .flex_1()
+                    .min_h_0()
+                    .pl(px(22.))
+                    .pr(px(18.))
+                    .pt(px(12.))
+                    .text_size(px(term_size()))
+                    .text_color(c(term_fg()))
+                    .child(chat)
+                    .context_menu(chat_menu)
+                    .into_any_element(),
                 Pane::Trajectory => div().flex_1().min_h_0().child(self.ledger_pane(cx)).into_any_element(),
             })
             .when_some(working, |d, (frame, secs)| {
@@ -3158,6 +3170,18 @@ fn tidy(output: &str) -> String {
     out.join("\n").trim_end().to_string()
 }
 
+/// The chat's right-click menu: Copy, the text selected in the window (a reply, a prompt, an unfolded tool output
+/// or thought), greyed out with nothing selected. ⌘C (Ctrl+C) copies the same.
+fn chat_menu(menu: gpui_component::menu::PopupMenu, window: &mut Window, cx: &mut Context<gpui_component::menu::PopupMenu>) -> gpui_component::menu::PopupMenu {
+    // trimmed, as ⌘C copies it (gpui-base's Root)
+    let text = TextSelection::selected_text(window, cx).trim().to_string();
+    menu.item(
+        PopupMenuItem::new("Copy")
+            .disabled(text.is_empty())
+            .on_click(move |_, _, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()))),
+    )
+}
+
 /// A line with a gutter: `mark` in a fixed column (the bullet), the body beside it.
 fn gutter(mark: impl IntoElement, body: impl IntoElement) -> Div {
     h_flex().w_full().items_start().child(div().w(px(20.)).flex_none().child(mark)).child(div().flex_1().min_w_0().child(body))
@@ -3174,7 +3198,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle(ix, cx))
     };
     let body: AnyElement = match entry {
-        Entry::User(text) => gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(text))
+        Entry::User(text) => gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(SelectableText::new(format!("user-{ix}"), text)))
             .bg(c(term_band()))
             .px(px(8.))
             .py(px(5.))
@@ -3201,7 +3225,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                         .when(!open, |d| d.child(div().flex_1().min_w_0().italic().truncate().text_color(c(0x5c6566)).child(preview)))
                         .on_click(toggle),
                 ))
-                .when(open, |d| d.child(gutter(div(), div().italic().whitespace_normal().text_color(c(TERM_DIM)).child(text))))
+                .when(open, |d| d.child(gutter(div(), div().italic().whitespace_normal().text_color(c(TERM_DIM)).child(SelectableText::new(format!("think-text-{ix}"), text)))))
                 .into_any_element()
         }
         Entry::Tool(tool) => {
@@ -3216,6 +3240,7 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
             let lines = output.lines().count();
             let shown = if open { clip(&output, 400, 60_000) } else { clip(&output, 3, 600) };
             let long_input = tool.input.lines().count() > 1 || tool.input.chars().count() > 160;
+            let folded = !open && shown != output;
             let out_text = if output.is_empty() {
                 if running { "Running…".to_string() } else { "(no output)".to_string() }
             } else if !open && lines > 3 {
@@ -3235,16 +3260,24 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                         .child(div().min_w_0().truncate().text_color(c(term_fg())).child(format!("({arg})")))
                         .on_click(toggle.clone()),
                 ))
-                .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(TERM_DIM)).child(format!("$ {}", tool.input)))))
+                .when(open && long_input, |d| d.child(gutter(div(), div().whitespace_normal().text_color(c(TERM_DIM)).child(SelectableText::new(format!("tool-in-{ix}"), format!("$ {}", tool.input))))))
                 .child(gutter(
                     div(),
                     h_flex()
                         .id(SharedString::from(format!("tool-out-{ix}")))
                         .items_start()
-                        .cursor_pointer()
-                        .on_click(toggle)
+                        // folded with more to show: a click unfolds it; the whole output is shown: it can be selected
+                        // (a drag would end in a click that folds it again; the tool's line still does)
+                        .when(folded, |d| d.cursor_pointer().on_click(toggle))
                         .child(div().w(px(32.)).flex_none().text_color(c(TERM_DIM)).child("⎿"))
-                        .child(div().flex_1().min_w_0().whitespace_normal().text_color(c(if running && output.is_empty() { TERM_GREEN } else { TERM_DIM })).child(out_text)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .text_color(c(if running && output.is_empty() { TERM_GREEN } else { TERM_DIM }))
+                                .map(|d| if folded { d.child(out_text) } else { d.child(SelectableText::new(format!("tool-out-text-{ix}"), out_text)) }),
+                        ),
                 ))
                 .into_any_element()
         }

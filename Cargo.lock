@@ -118,6 +118,7 @@ dependencies = [
  "async-channel",
  "block2 0.6.2",
  "futures",
+ "gpui-base",
  "gpui-component",
  "gpui-pre",
  "gpui-pre-platform",
