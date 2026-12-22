@@ -71,7 +71,7 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     let live_mode = std::env::var_os("SHOT_LIVE").is_some();
     live(&mut cx, win.into(), if live_mode { secs("SHOT_WAIT", 5.) } else { 0.2 });
     // a step `drag:X,Y-X,Y` drags the left button from one point to the other (a text selection), `right:X,Y` clicks
-    // the right button there (a context menu);
+    // the right button there (a context menu), `wheel:X,Y,DY` scrolls DY pixels there (up: positive);
     // a step `mark:TEXT` puts TEXT in the new-session dialog's folder field as an input method composing it does;
     // `key:STROKE` presses a key the way the platform does (cmd-k, down, enter); `find:TEXT` puts TEXT in ⌘K's field
     for step in std::env::var("SHOT_CLICK").unwrap_or_default().split(';') {
@@ -94,6 +94,14 @@ pub fn run(out: &Path, replay: Option<&Path>) {
             drag(&mut cx, win.into(), a, b);
         } else if let Some(at) = step.strip_prefix("right:").and_then(point) {
             right_click(&mut cx, win.into(), at);
+        } else if let Some((at, dy)) = step.strip_prefix("wheel:").and_then(|r| r.rsplit_once(',')).and_then(|(p, d)| Some((point(p)?, d.trim().parse::<f32>().ok()?))) {
+            let _ = cx.update_window(win.into(), |_, window, cx| {
+                let m = gpui::Modifiers::default();
+                window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: at, pressed_button: None, modifiers: m }), cx);
+                let delta = gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(dy)));
+                window.dispatch_event(gpui::PlatformInput::Scroll(gpui::ScrollEvent { position: at, delta, modifiers: m, touch_phase: gpui::TouchPhase::Moved, source: gpui::ScrollSource::Pointer }), cx);
+            });
+            cx.run_until_parked();
         } else if let Some(at) = point(step) {
             click(&mut cx, win.into(), at);
         } else {
@@ -355,6 +363,10 @@ fn made_up() -> Thread {
     };
     let chunk = |s: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(s)));
     let mut t = Thread::default();
+    // a turn done before: its Done line, then the rule above the next prompt
+    t.prompt("Is the scraper still up on the HP?".into(), 1_797_000_000_000);
+    t.apply(SessionUpdate::AgentMessageChunk(chunk("Yes: gp-creative's web answers on `:8090`, last crawl at 08:30.")));
+    t.end_turn(1_797_000_137_000, false);
     t.push(Entry::User("Run the tests of gp-creative and fix what fails.".into()));
     t.apply(SessionUpdate::AgentThoughtChunk(chunk("The user wants the tests run. I'll start with pytest -q in the project dir,\nthen read the failure.")));
     t.apply(SessionUpdate::ToolCall(

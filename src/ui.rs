@@ -808,7 +808,7 @@ impl ChatView {
                 }
             }
             Event::Prompt(text) => {
-                let c = self.thread.push(Entry::User(text));
+                let c = self.thread.prompt(text, at);
                 self.changed(c);
                 self.state = State::Running;
                 self.stopping = false;
@@ -840,10 +840,14 @@ impl ChatView {
                     let c = self.thread.push(Entry::Notice(format!("turn ended: {why}")));
                     self.changed(c);
                 }
+                if let Some(c) = self.thread.end_turn(at, why != "EndTurn") {
+                    self.changed(c);
+                }
             }
             Event::Closed(why) => {
                 self.state = State::Closed;
                 self.turn_started = None;
+                self.thread.drop_turn();
                 let c = self.thread.push(Entry::Notice(format!("connection closed: {why}")));
                 self.changed(c);
             }
@@ -3182,26 +3186,66 @@ fn chat_menu(menu: gpui_component::menu::PopupMenu, window: &mut Window, cx: &mu
     )
 }
 
+/// The past-tense verb of a turn's `Done` line, as Claude Code picks one at random; here from the turn's end time, so
+/// it stays the same on every frame and every window.
+fn done_verb(at_ms: u64) -> &'static str {
+    const VERBS: [&str; 8] = ["Baked", "Brewed", "Churned", "Cooked", "Crunched", "Sautéed", "Simmered", "Worked"];
+    VERBS[(at_ms / 1000 % VERBS.len() as u64) as usize]
+}
+
+/// How long a turn took, as Claude Code writes it: "3s", "2m 17s", "1h 2m".
+fn took(ms: u64) -> String {
+    let s = ((ms + 500) / 1000).max(1);
+    match s {
+        0..60 => format!("{s}s"),
+        60..3600 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, s / 60 % 60),
+    }
+}
+
+/// The local time of an epoch time in ms, as Claude Code writes when a turn was done: "9:56 PM".
+fn clock_12h(at_ms: u64) -> String {
+    let secs = (at_ms / 1000) as libc::time_t;
+    // SAFETY: localtime_r only writes the tm it is given
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&secs, &mut tm) }.is_null() {
+        return String::new();
+    }
+    am_pm(tm.tm_hour as u32, tm.tm_min as u32)
+}
+
+fn am_pm(hour: u32, min: u32) -> String {
+    let h = if hour.is_multiple_of(12) { 12 } else { hour % 12 };
+    format!("{h}:{min:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
 /// A line with a gutter: `mark` in a fixed column (the bullet), the body beside it.
 fn gutter(mark: impl IntoElement, body: impl IntoElement) -> Div {
     h_flex().w_full().items_start().child(div().w(px(20.)).flex_none().child(mark)).child(div().flex_1().min_w_0().child(body))
 }
 
 fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
-    let (entry, open, spin) = {
+    let (entry, open, spin, later_prompt) = {
         let this = view.read(cx);
         let Some(e) = this.thread.entries.get(ix) else { return div().into_any_element() };
-        (e.clone(), this.open.contains(&ix), this.spinner())
+        // a prompt after the first one: a rule above it, between the turns, as Claude Code draws them
+        let later = matches!(e, Entry::User(_)) && this.thread.entries[..ix].iter().any(|e| matches!(e, Entry::User(_)));
+        (e.clone(), this.open.contains(&ix), this.spinner(), later)
     };
     let toggle = {
         let view = view.clone();
         move |_: &ClickEvent, _: &mut Window, cx: &mut App| view.update(cx, |this, cx| this.toggle(ix, cx))
     };
     let body: AnyElement = match entry {
-        Entry::User(text) => gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(SelectableText::new(format!("user-{ix}"), text)))
-            .bg(c(term_band()))
-            .px(px(8.))
-            .py(px(5.))
+        Entry::User(text) => v_flex()
+            .w_full()
+            .when(later_prompt, |d| d.child(div().w_full().h(px(1.)).mb(px(14.)).bg(ca(TERM_DIM, 0.4))))
+            .child(
+                gutter(div().text_color(c(TERM_DIM)).child(">"), div().whitespace_normal().text_color(c(TERM_BRIGHT)).child(SelectableText::new(format!("user-{ix}"), text)))
+                    .bg(c(term_band()))
+                    .px(px(8.))
+                    .py(px(5.)),
+            )
             .into_any_element(),
         Entry::Agent(text) => {
             // inline code as Claude Code's Dark Green theme prints it in the user's terminal: green, no chip
@@ -3345,6 +3389,11 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                 .into_any_element()
         }
         Entry::Notice(text) => gutter(div().text_color(c(TERM_DIM)).child("·"), div().text_color(c(TERM_DIM)).child(text)).into_any_element(),
+        Entry::Done { took_ms, at_ms, stopped } => gutter(
+            div().text_color(c(TERM_DIM)).child("✻"),
+            div().text_color(c(TERM_DIM)).child(format!("{} for {} · {} {}", done_verb(at_ms), took(took_ms), if stopped { "stopped" } else { "done" }, clock_12h(at_ms))),
+        )
+        .into_any_element(),
     };
     div().w_full().pb(px(14.)).child(body).into_any_element()
 }
@@ -3633,6 +3682,20 @@ fn short_id(v: &serde_json::Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turns_done_line_reads_as_claude_codes() {
+        assert_eq!(took(2_600), "3s");
+        assert_eq!(took(137_000), "2m 17s");
+        assert_eq!(took(307_000), "5m 7s");
+        assert_eq!(took(3_725_000), "1h 2m");
+        assert_eq!(took(0), "1s");
+        assert_eq!(am_pm(21, 56), "9:56 PM");
+        assert_eq!(am_pm(0, 5), "12:05 AM");
+        assert_eq!(am_pm(12, 0), "12:00 PM");
+        assert_eq!(am_pm(9, 7), "9:07 AM");
+        assert_eq!(done_verb(1_000), done_verb(1_999), "one verb per turn, whatever the frame");
+    }
 
     #[test]
     fn hermes_tool_results_read_as_plain_lines() {

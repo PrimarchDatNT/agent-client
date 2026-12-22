@@ -419,6 +419,7 @@ fn short(e: &thread::Entry) -> String {
         thread::Entry::User(t) | thread::Entry::Agent(t) | thread::Entry::Thought(t) | thread::Entry::Notice(t) => t.clone(),
         thread::Entry::Tool(t) => format!("[{:?} {:?}] {} | in: {} | out: {}", t.kind, t.status, t.title, t.input, t.output),
         thread::Entry::Plan(p) => format!("plan: {} items", p.len()),
+        thread::Entry::Done { took_ms, stopped, .. } => format!("turn {} after {took_ms} ms", if *stopped { "stopped" } else { "done" }),
         thread::Entry::Permission(p) => format!("{} {:?}", p.title, p.options.iter().map(|o| &o.1).collect::<Vec<_>>()),
     };
     let one: String = s.replace('\n', "⏎").chars().take(140).collect();

@@ -15,6 +15,10 @@ pub enum Entry {
     Plan(Vec<PlanItem>),
     Permission(Permission),
     Notice(String),
+    /// The end of a turn, as Claude Code marks it (`✻ Cooked for 2m 17s · done 9:56 PM`): how long it ran from its
+    /// prompt (ms), when it ended (epoch ms), and whether it ended otherwise than by the agent finishing (cancelled,
+    /// a limit).
+    Done { took_ms: u64, at_ms: u64, stopped: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +67,8 @@ pub struct Thread {
     pub config: Vec<(String, String)>,
     /// the same options whole, for the pickers
     pub options: Vec<ConfigOption>,
+    /// when the turn running now was prompted (epoch ms), for its `Done`
+    turn_at: Option<u64>,
 }
 
 /// A session config option the agent offers (ACP `configOptions`, type "select").
@@ -82,6 +88,24 @@ impl Thread {
     pub fn push(&mut self, entry: Entry) -> Change {
         self.entries.push(entry);
         Change { index: self.entries.len() - 1, new: true }
+    }
+
+    /// A prompt sent at `at` (epoch ms): its turn starts.
+    pub fn prompt(&mut self, text: String, at: u64) -> Change {
+        self.turn_at = Some(at);
+        self.push(Entry::User(text))
+    }
+
+    /// The turn ended at `at`: a `Done` line after it, when its prompt was seen here (not in a conversation the agent
+    /// replays, whose turns have no times).
+    pub fn end_turn(&mut self, at: u64, stopped: bool) -> Option<Change> {
+        let from = self.turn_at.take()?;
+        Some(self.push(Entry::Done { took_ms: at.saturating_sub(from), at_ms: at, stopped }))
+    }
+
+    /// The session went away in the middle of a turn: that turn gets no `Done`.
+    pub fn drop_turn(&mut self) {
+        self.turn_at = None;
     }
 
     pub fn apply(&mut self, update: SessionUpdate) -> Option<Change> {
@@ -302,6 +326,25 @@ mod tests {
 
     fn chunk(s: &str) -> ContentChunk {
         ContentChunk::new(ContentBlock::Text(TextContent::new(s)))
+    }
+
+    #[test]
+    fn a_turn_prompted_here_ends_with_how_long_it_took() {
+        let mut t = Thread::default();
+        t.prompt("hi".into(), 1_000);
+        t.push(Entry::Agent("hello".into()));
+        assert_eq!(t.end_turn(138_000, false), Some(Change { index: 2, new: true }));
+        assert_eq!(t.entries[2], Entry::Done { took_ms: 137_000, at_ms: 138_000, stopped: false });
+        // one Done per turn; a turn the agent replays (no prompt here) or one whose session went away gets none
+        assert_eq!(t.end_turn(139_000, false), None);
+        t.apply(SessionUpdate::UserMessageChunk(chunk("again")));
+        assert_eq!(t.end_turn(140_000, false), None);
+        t.prompt("third".into(), 150_000);
+        t.drop_turn();
+        assert_eq!(t.end_turn(160_000, true), None);
+        t.prompt("fourth".into(), 170_000);
+        assert_eq!(t.end_turn(175_000, true), Some(Change { index: 6, new: true }));
+        assert_eq!(t.entries[6], Entry::Done { took_ms: 5_000, at_ms: 175_000, stopped: true });
     }
 
     #[test]
