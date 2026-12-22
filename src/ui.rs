@@ -3250,7 +3250,16 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
         Entry::Agent(text) => {
             // inline code as Claude Code's Dark Green theme prints it in the user's terminal: green, no chip
             let code = gpui::StyleRefinement::default().text_color(c(TERM_GREEN)).bg(gpui::transparent_black());
-            let md = TextView::markdown(SharedString::from(format!("agent-{ix}")), text).inline_code_style(code);
+            // code blocks at the chat's size (the theme's mono size, 13, looked small beside it), in Frog Green's
+            // editor colors around its syntax colors (`style::code_theme`)
+            let zed = &gpui_component::ActiveTheme::theme(cx).highlight_theme.style;
+            let mut block = gpui::StyleRefinement::default().text_size(px(term_size()));
+            if let (Some(bg), Some(fg)) = (zed.editor_background, zed.editor_foreground) {
+                block = block.bg(bg).text_color(fg);
+            }
+            let md = TextView::markdown(SharedString::from(format!("agent-{ix}")), text)
+                .inline_code_style(code)
+                .style(gpui_component::text::TextViewStyle::default().code_block(block));
             gutter(div().text_color(c(term_fg())).child("●"), div().text_color(c(term_fg())).child(md)).into_any_element()
         }
         Entry::Thought(text) => {

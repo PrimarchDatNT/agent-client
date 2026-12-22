@@ -380,7 +380,7 @@ fn made_up() -> Thread {
         ToolCall::new("t2", "Read gpc.py").kind(ToolKind::Read).status(ToolCallStatus::InProgress).raw_input(serde_json::json!({"path": "gpc.py", "offset": 1200, "limit": 80})),
     ));
     t.apply(SessionUpdate::AgentMessageChunk(chunk(
-        "One test fails: `test_mine_flag` expects a **`mine`** key in each digest row.\n\n- `build_digest()` drops it when `my_apps` is empty\n- fix: default it to `False`\n\n```python\nrow.setdefault(\"mine\", False)\n```",
+        "One test fails: `test_mine_flag` expects a **`mine`** key in each digest row.\n\n- `build_digest()` drops it when `my_apps` is empty\n- fix: default it to `False`\n\n```python\nfor row in rows:  # the digest's rows\n    row.setdefault(\"mine\", False)\n```",
     )));
     let ask = serde_json::json!({"sessionId": "s", "toolCall": {"toolCallId": "t3", "title": "Edit gpc.py (1 line)"},
         "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}, {"optionId": "always", "name": "Always allow", "kind": "allow_always"}, {"optionId": "no", "name": "Reject", "kind": "reject_once"}]});

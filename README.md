@@ -30,7 +30,8 @@ tools that ran. The raw ACP traffic is there too.
 - **Middle, the chat:** drawn the way Claude Code draws itself in a terminal. Prompts on a band, `●` replies, one
   line per tool call with its output under `⎿`, thinking folded, permission requests as buttons; a turn ends with
   `✻ Cooked for 2m 17s · done 9:56 PM` (from the times of its prompt and its end, also in a window opened later)
-  and a rule above the next prompt. Under the
+  and a rule above the next prompt. Code blocks are at the chat's size, highlighted with tree-sitter in Zed's Frog
+  Green (`assets/frog-green.json`, a copy of the Zed theme; the grammars are listed in Cargo.toml). Under the
   prompt, in its box, the session's pickers (model, effort, edits) and the context used with auto compact
   (below). Its other tab is the session's **trajectory** (below). Replies, prompts, unfolded thinking and a tool's
   whole output can be selected with the mouse; the right-click menu's Copy (or ⌘C, Ctrl+C) copies the selection.

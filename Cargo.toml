@@ -11,7 +11,15 @@ description = "A small native chat client for ACP agents (Hermes first), with th
 [dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.16" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
-gpui-component = "=0.13.0"
+# code blocks in the chat highlighted with tree-sitter (Zed's queries), in Zed's Frog Green (style::code_theme):
+# the grammars of what a coding chat shows; JSON comes with "tree-sitter"
+gpui-component = { version = "=0.13.0", features = [
+    "tree-sitter", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-css", "tree-sitter-diff",
+    "tree-sitter-go", "tree-sitter-html", "tree-sitter-java", "tree-sitter-javascript", "tree-sitter-kotlin",
+    "tree-sitter-make", "tree-sitter-markdown", "tree-sitter-python", "tree-sitter-ruby", "tree-sitter-rust",
+    "tree-sitter-sql", "tree-sitter-swift", "tree-sitter-toml", "tree-sitter-tsx", "tree-sitter-typescript",
+    "tree-sitter-yaml",
+] }
 # the window's text selection (what the chat's right-click Copy copies) and selectable plain text: gpui-component's
 # own base, same version
 gpui-base = "=0.13.0"

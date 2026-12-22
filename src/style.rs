@@ -9,10 +9,12 @@
 //! ("Google Sans Static", e.g. ~/.local/share/fonts/google-sans-static/GoogleSansStatic-Medium.ttf).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::SystemTime;
 
 use gpui::{App, Global, Hsla, SharedString, px, rgb};
+use gpui_component::highlighter::HighlightTheme;
 use gpui_component::{Theme, ThemeMode};
 
 pub const BG_TITLE: u32 = 0x1b1b1c;
@@ -70,6 +72,38 @@ pub fn term_size() -> f32 {
 /// The terminal's `font-size` as read.
 fn terminal_size() -> f32 {
     f32::from_bits(TERM_SIZE_NOW.load(Relaxed))
+}
+
+/// Zed's theme file of the user's "Frog Green" (~/.config/zed/themes/frog-green.json, copied as it is): the colors of
+/// the chat's code blocks.
+const FROG_GREEN_JSON: &str = include_str!("../assets/frog-green.json");
+
+/// The colors of the chat's code blocks: the theme "Frog Green" of [`FROG_GREEN_JSON`] (its syntax colors and its
+/// editor's background and text), else gpui-component's dark one.
+pub fn code_theme() -> Arc<HighlightTheme> {
+    #[derive(serde::Deserialize)]
+    struct File {
+        themes: Vec<serde_json::Value>,
+    }
+    let parsed = serde_json::from_str::<File>(FROG_GREEN_JSON).ok().and_then(|f| {
+        let theme = f.themes.into_iter().find(|t| t["name"] == "Frog Green")?;
+        serde_json::from_value::<HighlightTheme>(theme).ok()
+    });
+    parsed.map(Arc::new).unwrap_or_else(HighlightTheme::default_dark)
+}
+
+/// Code fences named so are highlighted as bash: gpui-component knows `sh` as bash, but not these, which agents write
+/// too.
+const SHELL_ALIASES: [&str; 4] = ["shell", "zsh", "console", "shellscript"];
+
+/// Registers [`SHELL_ALIASES`] with the highlighter's languages.
+pub fn register_shell_aliases() {
+    let langs = gpui_component::highlighter::LanguageRegistry::singleton();
+    if let Some(bash) = langs.language("bash") {
+        for alias in SHELL_ALIASES {
+            langs.register(alias, &bash);
+        }
+    }
 }
 
 /// The band under the user's prompt: the background lifted by 0x10 a channel (Ghostty's 0x282828 gave 0x383838).
@@ -287,8 +321,11 @@ pub fn init(cx: &mut App) {
     colors.status_bar_border = c(BORDER);
     colors.drag_border = c(BORDER);
     colors.window_border = c(BORDER);
-    // the Base theme the text views draw from (code blocks and inline code take its mono family) is rebuilt
-    // from this one only on change/update: without this they kept the stock mono (Menlo on the Mac)
+    t.highlight_theme = code_theme();
+    register_shell_aliases();
+    // the Base theme the text views draw from (code blocks and inline code take its mono family, and their
+    // highlighter `highlight_theme`) is rebuilt from this one only on change/update: without this they kept the stock
+    // mono (Menlo on the Mac)
     Theme::sync_base(cx);
     cx.set_global(fonts);
     cx.set_global(crate::icons::Icons::new());
@@ -296,7 +333,38 @@ pub fn init(cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{GHOSTTY, Look, TERM_FG_GHOSTTY, TERM_SIZE_GHOSTTY, lift, parse_hex, terminal_look};
+    use super::{GHOSTTY, Look, SHELL_ALIASES, TERM_FG_GHOSTTY, TERM_SIZE_GHOSTTY, code_theme, lift, parse_hex, register_shell_aliases, terminal_look};
+
+    #[test]
+    fn code_blocks_take_zeds_frog_green() {
+        let t = code_theme();
+        assert_eq!(t.name, "Frog Green");
+        // as #RRGGBB: through HSL the channels come back a few ulps off
+        let hex = |h: gpui::Hsla| {
+            let c = gpui::Rgba::from(h);
+            [c.r, c.g, c.b].iter().fold(0u32, |acc, v| acc << 8 | (v * 255.).round() as u32)
+        };
+        let color = |name: &str| hex(t.style.syntax.style(name).and_then(|s| s.color).unwrap());
+        assert_eq!(color("keyword"), 0x7ed957);
+        assert_eq!(color("string"), 0xa8e6a3);
+        assert_eq!(color("function"), 0x8fd0f7);
+        assert_eq!(color("comment"), 0x7f7f7f);
+        assert_eq!(hex(t.style.editor_background.unwrap()), 0x252525);
+        assert_eq!(hex(t.style.editor_foreground.unwrap()), 0xe8e8e8);
+    }
+
+    #[test]
+    fn shell_fences_are_highlighted_as_bash() {
+        let langs = gpui_component::highlighter::LanguageRegistry::singleton();
+        assert!(langs.language("bash").is_some_and(|l| l.has_grammar()), "no bash grammar built in");
+        register_shell_aliases();
+        for alias in SHELL_ALIASES {
+            assert_eq!(langs.language(alias).map(|l| l.name), Some("bash".into()), "{alias}");
+        }
+        for (fence, name) in [("rs", "rust"), ("py", "python"), ("kt", "kotlin"), ("ts", "typescript"), ("json", "json")] {
+            assert!(langs.language(fence).is_some_and(|l| l.name == name && l.has_grammar()), "{fence}");
+        }
+    }
 
     #[test]
     fn claude_sessions_terminal_toml_sets_the_chat_look() {
