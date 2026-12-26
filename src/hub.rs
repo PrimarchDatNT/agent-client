@@ -38,6 +38,8 @@ enum Incoming {
 
 /// The most messages from the service applied in one update.
 const BATCH: usize = 512;
+/// The sessions whose views the window keeps (the one shown and those shown before it, `Hub::keep_views`).
+const VIEWS_KEPT: usize = 4;
 
 /// Lets the UI thread do its other work (draw a frame) before this task goes on.
 async fn yield_now() {
@@ -94,6 +96,8 @@ pub struct Hub {
     past_sids: HashMap<String, String>,
     /// the session the window showed last: another one shown gets the keys (its composer focused)
     shown: Option<String>,
+    /// the sessions shown, the latest last: past `VIEWS_KEPT`, the oldest's view goes (`keep_views`)
+    shown_order: Vec<String>,
     /// the app's icon was given its count of waiting sessions once (`notify::set_badge`)
     badged: bool,
     /// the first list came: a service with no session got one then
@@ -263,6 +267,7 @@ impl Hub {
             past_pending: None,
             past_sids: HashMap::new(),
             shown: None,
+            shown_order: vec![],
             badged: false,
             listed: false,
             exe,
@@ -333,6 +338,7 @@ impl Hub {
             past_pending: None,
             past_sids: HashMap::new(),
             shown: None,
+            shown_order: vec![],
             badged: false,
             listed: true,
             exe: None,
@@ -355,6 +361,23 @@ impl Hub {
     pub fn send(&self, msg: ToService) {
         if let Some(out) = &self.out {
             let _ = out.send(serde_json::to_string(&msg).unwrap_or_default());
+        }
+    }
+
+    /// `sid` shown now: the views of the `VIEWS_KEPT` sessions shown last stay; an older one is detached
+    /// from its session and dropped (what was typed in it kept), as a view keeps every event of its session
+    /// and was sent each new one for the window's life. Shown again, it is made anew from the session's log
+    /// (folded at each turn's end), as after a `Reset`.
+    fn keep_views(&mut self, sid: &str, cx: &mut Context<Self>) {
+        let views = &self.views;
+        for old in shown_now(&mut self.shown_order, sid, |s| views.contains_key(s), VIEWS_KEPT) {
+            if let Some(v) = self.views.remove(&old) {
+                let draft = v.read(cx).draft(cx);
+                if !draft.is_empty() {
+                    self.drafts.insert(old.clone(), draft);
+                }
+                self.send(ToService::Detach { sid: old });
+            }
         }
     }
 
@@ -809,8 +832,16 @@ impl Hub {
                     crate::acp::Event::Ready { .. } | crate::acp::Event::TurnEnded(_) => self.want_past(&sid, false),
                     _ => {}
                 }
+                // HISTORY's lists, and its "listing" (asked again at a turn's end)
+                let history = matches!(&*ev, crate::acp::Event::Past { .. } | crate::acp::Event::Deleted { .. } | crate::acp::Event::Ready { .. } | crate::acp::Event::TurnEnded(_));
                 if let Some(v) = self.views.get(&sid) {
                     v.update(cx, |v, cx| v.on_logged(seq, at, *ev, cx));
+                }
+                // the view redraws the window itself when it is the one shown (GPUI redraws a window for an
+                // entity it draws): the whole window drawn again for every streamed chunk of every session open
+                // here, shown or not, is what this saves
+                if !history {
+                    return;
                 }
             }
             Incoming::Msg(FromService::Reset { sid }) => {
@@ -933,6 +964,7 @@ impl Render for Hub {
                 // the view the keys went to is gone from the window (⌘J, ⌘K, a row clicked): its composer has them
                 if self.shown.as_deref() != Some(sid.as_str()) {
                     self.shown = Some(sid.clone());
+                    self.keep_views(&sid, cx);
                     let v = view.clone();
                     window.defer(cx, move |window, cx| v.update(cx, |v, cx| v.focus_composer(window, cx)));
                 }
@@ -1024,6 +1056,15 @@ impl Continuing {
     }
 }
 
+/// `sid` shown now, last in `order` (the sessions shown, oldest first, those with no view any more left out):
+/// the ones past the latest `kept`, oldest first, whose views go.
+fn shown_now(order: &mut Vec<String>, sid: &str, has_view: impl Fn(&str) -> bool, kept: usize) -> Vec<String> {
+    order.retain(|s| s != sid && has_view(s));
+    order.push(sid.to_string());
+    let over = order.len().saturating_sub(kept);
+    order.drain(..over).collect()
+}
+
 fn folder_key(machine: &str, cwd: &str) -> String {
     format!("{machine}\n{cwd}")
 }
@@ -1073,6 +1114,23 @@ mod tests {
 
     fn info(sid: &str, status: Status) -> SessionInfo {
         SessionInfo { sid: sid.into(), status, ..Default::default() }
+    }
+
+    /// Four views kept: the fifth session shown lets the least recently shown one go; one shown again moves
+    /// to the end; one whose view went otherwise (its session closed, a Reset) is no longer counted.
+    #[test]
+    fn the_views_of_the_sessions_shown_last_are_kept() {
+        let mut order = vec![];
+        let all = |_: &str| true;
+        for sid in ["a", "b", "c", "d"] {
+            assert!(shown_now(&mut order, sid, all, 4).is_empty());
+        }
+        assert_eq!(shown_now(&mut order, "a", all, 4), Vec::<String>::new(), "shown again: last now");
+        assert_eq!(order, ["b", "c", "d", "a"]);
+        assert_eq!(shown_now(&mut order, "e", all, 4), ["b"]);
+        assert_eq!(order, ["c", "d", "a", "e"]);
+        assert!(shown_now(&mut order, "f", |s| s != "c", 4).is_empty(), "c's view went: no room to make");
+        assert_eq!(order, ["d", "a", "e", "f"]);
     }
 
     #[test]

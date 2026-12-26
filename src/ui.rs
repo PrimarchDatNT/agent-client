@@ -49,6 +49,7 @@ const SESSION_H: f32 = 56.0;
 /// square dots on the HP, none on the Mac, where Apple Braille's are tiny).
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPIN_MS: u64 = 80;
+const SPIN_BEHIND_MS: u64 = 1000;
 /// The new-session dialog: its distance from the window's top, the height of its folder rows (8 of 30 px)
 const NEW_TOP: f32 = 96.;
 const NEW_ROWS_H: f32 = 240.;
@@ -715,10 +716,14 @@ impl ChatView {
             return;
         }
         cx.spawn(async move |this, cx| {
+            // a frame every SPIN_MS while the app is in front; behind another app, a tick a second (the seconds of
+            // "Working…" go on): each one draws the whole window again
+            let mut every = SPIN_MS;
             loop {
-                cx.background_executor().timer(Duration::from_millis(SPIN_MS)).await;
+                cx.background_executor().timer(Duration::from_millis(every)).await;
                 let going = this.update(cx, |this, cx| {
                     cx.notify();
+                    every = if cx.active_window().is_some() { SPIN_MS } else { SPIN_BEHIND_MS };
                     this.spinning = this.state == State::Running;
                     this.spinning
                 });

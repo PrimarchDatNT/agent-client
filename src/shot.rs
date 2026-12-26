@@ -6,7 +6,7 @@
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
 //! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds; its
 //! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp,
-//! on the machine SHOT_HOST when set. SHOT_MACHINES (with SHOT_SESSIONS) has the service reach two machines, SHOT_DOWN with hp's link lost.
+//! on the machine SHOT_HOST when set. SHOT_MACHINES (with SHOT_SESSIONS) has the service reach two machines, SHOT_DOWN with hp's link lost. SHOT_TIME prints how long the frames drawn live took.
 //! SHOT_HISTORY puts three made-up past sessions of two agents in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's
 //! trash asks to delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_NEW=FOLDER opens the new-session dialog
 //! (with SHOT_SESSIONS) with FOLDER typed: one ending in `/` lists completions, one with "nope" names no folder. SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
@@ -127,6 +127,15 @@ pub fn run(out: &Path, replay: Option<&Path>) {
     }
     cx.capture_screenshot(win.into()).expect("capture").save(out).expect("png");
     println!("{}", out.display());
+    if std::env::var_os("SHOT_TIME").is_some() {
+        let mut d = DRAWS.with(|d| d.borrow().clone());
+        d.sort_by(f64::total_cmp);
+        if !d.is_empty() {
+            let mid = d[d.len() / 2];
+            let p90 = d[d.len() * 9 / 10];
+            println!("frames: {} · median {mid:.1} ms · p90 {p90:.1} ms · max {:.1} ms", d.len(), d[d.len() - 1]);
+        }
+    }
     // SHOT_CLIPBOARD=1: what the steps put on the clipboard (a menu's Copy)
     if std::env::var_os("SHOT_CLIPBOARD").is_some() {
         let text = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
@@ -142,9 +151,16 @@ fn live(cx: &mut gpui::HeadlessAppContext, win: gpui::AnyWindowHandle, secs: f64
         cx.run_until_parked();
         let _ = cx.update_window(win, |_, window, cx| {
             window.refresh();
+            let t = std::time::Instant::now();
             window.draw(cx).clear(cx);
+            DRAWS.with(|d| d.borrow_mut().push(t.elapsed().as_secs_f64() * 1000.));
         });
     }
+}
+
+thread_local! {
+    /// SHOT_TIME: how long each frame `live` drew took (ms), printed at the end
+    static DRAWS: std::cell::RefCell<Vec<f64>> = const { std::cell::RefCell::new(vec![]) };
 }
 
 thread_local! {
