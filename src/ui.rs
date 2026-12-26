@@ -6,7 +6,9 @@
 //! session's trajectory (`ledger.rs`), on the right an inspector for the call or the traffic picked in the tree or
 //! the record picked in the trajectory, and a status bar along the bottom.
 
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol::v1::schema::{PermissionOptionKind, ToolCallStatus, ToolKind};
@@ -47,6 +49,9 @@ const SESSION_H: f32 = 56.0;
 /// square dots on the HP, none on the Mac, where Apple Braille's are tiny).
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPIN_MS: u64 = 80;
+/// The new-session dialog: its distance from the window's top, the height of its folder rows (8 of 30 px)
+const NEW_TOP: f32 = 96.;
+const NEW_ROWS_H: f32 = 240.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -88,6 +93,10 @@ struct TraceRow {
 
 pub struct ChatView {
     thread: Thread,
+    /// each agent message's parsed markdown, by entry: a `TextView::markdown` element keeps it only from one frame
+    /// to the next, so a message scrolled out of the list's range (or the session switched away) was parsed anew
+    /// when it came back, a long one in the background: drawn empty for a frame, the list jumped
+    md: Rc<RefCell<HashMap<usize, Entity<gpui_component::text::TextViewState>>>>,
     /// chat entries folded open (thinking, long tool output)
     open: HashSet<usize>,
     chat: ListState,
@@ -235,6 +244,7 @@ impl ChatView {
             open: HashSet::new(),
             chat,
             trace,
+            md: Default::default(),
             trace_rows,
             trace_open: HashSet::new(),
             trace_list,
@@ -660,9 +670,19 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The service can be told something now (always true without one, in screenshots).
+    /// The service can be told something about this session now: it is reached, and so is the session's
+    /// machine (a prompt to one that is down got no answer: the card stayed Running, Stop at "Stopping…").
+    /// Always true without a service, in screenshots.
     fn connected(&self, cx: &App) -> bool {
-        self.hub_entity().is_none_or(|h| h.read(cx).conn == Conn::Up)
+        self.hub_entity().is_none_or(|h| h.read(cx).conn == Conn::Up) && self.machine_down(cx).is_none()
+    }
+
+    /// Why this session's machine can't be reached now, when it can't.
+    fn machine_down(&self, cx: &App) -> Option<String> {
+        if self.home {
+            return None;
+        }
+        self.hub_entity().and_then(|h| h.read(cx).unreachable(&self.machine))
     }
 
     /// Something said to the service about this session.
@@ -836,6 +856,11 @@ impl ChatView {
                 self.state = State::Ready;
                 self.turn_started = None;
                 self.stopping = false;
+                // a Close armed while it ran ("Stop and close") is for that turn: the next click asks again
+                self.close_armed = false;
+                for c in self.thread.stop_tools() {
+                    self.changed(c);
+                }
                 if why != "EndTurn" {
                     let c = self.thread.push(Entry::Notice(format!("turn ended: {why}")));
                     self.changed(c);
@@ -847,6 +872,9 @@ impl ChatView {
             Event::Closed(why) => {
                 self.state = State::Closed;
                 self.turn_started = None;
+                for c in self.thread.stop_tools() {
+                    self.changed(c);
+                }
                 self.thread.drop_turn();
                 let c = self.thread.push(Entry::Notice(format!("connection closed: {why}")));
                 self.changed(c);
@@ -1227,8 +1255,10 @@ impl ChatView {
 
     /// The session as claude-sessions draws its selected tab: a row on an accent card, its details under a hairline.
     fn session_card(&self, last: bool, cx: &mut Context<Self>) -> AnyElement {
-        let asking = self.thread.entries.iter().any(|e| matches!(e, Entry::Permission(p) if p.answer.is_none()));
+        // a request of this turn (one left open by an older service's Stop read Waiting at every turn after)
+        let asking = self.thread.entries.iter().rev().take_while(|e| !matches!(e, Entry::User(_))).any(|e| matches!(e, Entry::Permission(p) if p.answer.is_none()));
         let (pill, pill_color) = match self.state {
+            _ if self.machine_down(cx).is_some() => (Some("Offline"), FG_DIM),
             State::Starting => (Some("Starting"), WAIT),
             State::Running if asking => (Some("Waiting"), WAIT),
             State::Running => (Some("Running"), ACCENT),
@@ -1856,13 +1886,17 @@ impl ChatView {
         };
         let reached = machines.iter().find(|m| m.name == machine).cloned();
         let typed = self.new_folder.read(cx).value().trim().to_string();
-        // rows for what is in the field now, on the machine picked
-        let fresh = rows.filter(|(m, input, _, _)| *m == machine && input.trim() == typed).map(|(_, input, list, dir)| (input, list, dir));
+        // rows for what is in the field now, on the machine picked; while the answer for the last keystroke is on
+        // its way, the rows before it stay (an empty list for a moment at each keystroke made the dialog jump)
+        let here = rows.filter(|(m, ..)| *m == machine);
+        let fresh = here.clone().filter(|(_, input, _, _)| input.trim() == typed).map(|(_, input, list, dir)| (input, list, dir));
+        let shown = fresh.clone().or_else(|| here.map(|(_, input, list, dir)| (input, list, dir)));
         let up = reached.as_ref().is_none_or(|m| m.state == crate::proto::Link::Up);
         // Start pressed, the folder being asked
         let checking = waiting.is_some_and(|(m, folder, ..)| m == machine && folder == typed);
-        // a folder not known yet is asked when Start is pressed (`start_new`)
-        let can_start = up && !typed.is_empty() && !checking && !fresh.as_ref().is_some_and(|(_, _, dir)| !*dir);
+        // a folder not known yet is asked when Start is pressed (`start_new`); between keystrokes the last
+        // answer stands, so Start doesn't blink while a name is typed
+        let can_start = up && !typed.is_empty() && !checking && !shown.as_ref().is_some_and(|(_, _, dir)| !*dir);
         let chip = |id: SharedString, label: String, on: bool| {
             div()
                 .id(id)
@@ -1911,7 +1945,8 @@ impl ChatView {
             })));
         }
         let mut list = v_flex();
-        let suggestions = fresh.as_ref().map(|(_, l, _)| l.clone()).unwrap_or_default();
+        let suggestions = shown.as_ref().map(|(_, l, _)| l.clone()).unwrap_or_default();
+        let none_listed = suggestions.is_empty();
         for (i, sug) in suggestions.into_iter().enumerate() {
             let path = sug.path.clone();
             list = list.child(
@@ -1954,7 +1989,8 @@ impl ChatView {
             notes = notes.child(note(format!("{} can't be reached now ({why}).", m.name), WAIT));
         } else if checking {
             notes = notes.child(note(format!("Checking {typed} on {}…", if machine.is_empty() { &host } else { &machine }), FG_DIM));
-        } else if !typed.is_empty() && fresh.as_ref().is_some_and(|(_, _, dir)| !dir) {
+        } else if !typed.is_empty() && none_listed && fresh.as_ref().is_some_and(|(_, _, dir)| !dir) {
+            // only with nothing listed: a name half typed (`~/Desk`) has its completions under it
             notes = notes.child(note(format!("No folder {typed} on {}.", if machine.is_empty() { &host } else { &machine }), WAIT));
         }
         let cancel = div()
@@ -2000,8 +2036,11 @@ impl ChatView {
             .occlude()
             .bg(ca(0x000000, 0.45))
             .flex()
-            .items_center()
+            // held at the top, as a launcher is: the rows and notes change its height as one types, which would
+            // move the field when centred
+            .items_start()
             .justify_center()
+            .pt(px(NEW_TOP))
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                 this.new_open = false;
                 cx.notify();
@@ -2026,7 +2065,8 @@ impl ChatView {
                             .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Folder"))
                             .child(div().rounded(px(6.)).border_1().border_color(c(BORDER_INPUT)).bg(c(BG_INPUT)).child(Input::new(&self.new_folder).appearance(false))),
                     )
-                    .child(div().id("new-rows").max_h(px(240.)).overflow_y_scroll().child(list))
+                    // as high as 8 rows however many there are
+                    .child(div().id("new-rows").h(px(NEW_ROWS_H)).overflow_y_scroll().child(list))
                     .child(notes)
                     .child(
                         h_flex()
@@ -2046,7 +2086,10 @@ impl ChatView {
             (true, false) => first_line(&info.first_prompt),
             (true, true) => "New session".to_string(),
         };
+        // its machine can't be reached: what it does now isn't known (its service lists it closed meanwhile)
+        let offline = self.hub_entity().is_some_and(|h| h.read(cx).unreachable(&info.machine).is_some());
         let pill = match info.status {
+            _ if offline => Some(("Offline", FG_DIM)),
             Status::Starting => Some(("Starting", WAIT)),
             Status::Running => Some(("Running", ACCENT)),
             Status::Waiting => Some(("Waiting", WAIT)),
@@ -2551,6 +2594,7 @@ impl ChatView {
     fn status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let (label, color) = match self.state {
             _ if self.home => ("no session".to_string(), FG_DIM),
+            _ if let Some(why) = self.machine_down(cx) => (format!("{} can't be reached ({why}) · retrying", self.machine), DANGER),
             State::Starting => ("starting".to_string(), WAIT),
             State::Ready => ("ready".to_string(), ACCENT),
             State::Running if self.stopping => (format!("stopping · {}s", self.turn_started.map_or(0, |t| t.elapsed().as_secs())), WAIT),
@@ -3225,12 +3269,12 @@ fn gutter(mark: impl IntoElement, body: impl IntoElement) -> Div {
 }
 
 fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
-    let (entry, open, spin, later_prompt) = {
+    let (entry, open, spin, later_prompt, md) = {
         let this = view.read(cx);
         let Some(e) = this.thread.entries.get(ix) else { return div().into_any_element() };
         // a prompt after the first one: a rule above it, between the turns, as Claude Code draws them
         let later = matches!(e, Entry::User(_)) && this.thread.entries[..ix].iter().any(|e| matches!(e, Entry::User(_)));
-        (e.clone(), this.open.contains(&ix), this.spinner(), later)
+        (e.clone(), this.open.contains(&ix), this.spinner(), later, this.md.clone())
     };
     let toggle = {
         let view = view.clone();
@@ -3257,7 +3301,21 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
             if let (Some(bg), Some(fg)) = (zed.editor_background, zed.editor_foreground) {
                 block = block.bg(bg).text_color(fg);
             }
-            let md = TextView::markdown(SharedString::from(format!("agent-{ix}")), text)
+            // the entry's own parsed text, kept with the view: a streamed reply grows it (`set_text` parses
+            // only what was added)
+            let known = md.borrow().get(&ix).cloned();
+            let state = match known {
+                Some(state) => {
+                    state.update(cx, |s, cx| s.set_text(&text, cx));
+                    state
+                }
+                None => {
+                    let state = cx.new(|cx| gpui_component::text::TextViewState::markdown(&text, cx));
+                    md.borrow_mut().insert(ix, state.clone());
+                    state
+                }
+            };
+            let md = TextView::new(&state)
                 .inline_code_style(code)
                 .style(gpui_component::text::TextViewStyle::default().code_block(block));
             gutter(div().text_color(c(term_fg())).child("●"), div().text_color(c(term_fg())).child(md)).into_any_element()
@@ -3282,10 +3340,11 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
                 .into_any_element()
         }
         Entry::Tool(tool) => {
-            let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress);
+            let running = matches!(tool.status, ToolCallStatus::Pending | ToolCallStatus::InProgress) && !tool.stopped;
             let mark = match tool.status {
                 ToolCallStatus::Completed => div().text_color(c(TERM_GREEN)).child("●"),
                 ToolCallStatus::Failed => div().text_color(c(TERM_RED)).child("●"),
+                _ if tool.stopped => div().text_color(c(TERM_DIM)).child("●"),
                 _ => div().h(px(20.)).flex().items_center().child(spinner_el(spin, 3.5, TERM_GREEN)),
             };
             let (name, arg) = tool_head(&tool);
@@ -3295,7 +3354,13 @@ fn chat_row(view: &Entity<ChatView>, ix: usize, cx: &mut App) -> AnyElement {
             let long_input = tool.input.lines().count() > 1 || tool.input.chars().count() > 160;
             let folded = !open && shown != output;
             let out_text = if output.is_empty() {
-                if running { "Running…".to_string() } else { "(no output)".to_string() }
+                if running {
+                    "Running…".to_string()
+                } else if tool.stopped && !matches!(tool.status, ToolCallStatus::Completed | ToolCallStatus::Failed) {
+                    "(stopped)".to_string()
+                } else {
+                    "(no output)".to_string()
+                }
             } else if !open && lines > 3 {
                 format!("{shown} (click to expand)")
             } else {

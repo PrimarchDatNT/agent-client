@@ -153,11 +153,20 @@ impl Kind {
         matches!(self, Kind::Hermes | Kind::Claude)
     }
 
-    /// The sessions of `list` (as the agent run by `command` listed them) that are its own. Every Claude agent of
-    /// a machine lists the same store (`~/.claude/projects`): where `agents` has more than one, one run through
-    /// a program before the adapter (claude-local) keeps those sent to a custom endpoint, the adapter run as it
-    /// is the others (`claude::custom_endpoint`), so that each shows once and opens on the model it ran on.
+    /// The sessions of `list` (as the agent run by `command` listed them) that are its own and not open
+    /// elsewhere. Claude Code lists the sessions a claude runs now too (in a terminal, in claude-sessions): they
+    /// are left out (`claude::live_sessions`), as opening one here too would have two processes write it (and
+    /// their updates kept moving them up HISTORY). Every Claude agent of a machine lists the same store
+    /// (`~/.claude/projects`): where `agents` has more than one, one run through a program before the adapter
+    /// (claude-local) keeps those sent to a custom endpoint, the adapter run as it is the others
+    /// (`claude::custom_endpoint`), so that each shows once and opens on the model it ran on.
     pub fn own_past(self, agents: &[AgentDef], command: &[String], list: Vec<PastSession>) -> Vec<PastSession> {
+        let list = if self == Kind::Claude && crate::api::ssh_prefix(command).is_none() {
+            let live = claude::live_sessions();
+            list.into_iter().filter(|s| !live.contains(&s.id)).collect()
+        } else {
+            list
+        };
         self.own_past_by(agents, command, list, |s| claude::custom_endpoint(&s.cwd, &s.id))
     }
 

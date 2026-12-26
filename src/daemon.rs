@@ -254,6 +254,12 @@ impl Inner {
     /// Logs an event in its session and sends it to the session's windows; the list goes to every window when
     /// the session's summary changed.
     fn record(&mut self, sid: &str, ev: Event) {
+        // a turn that ends (or an agent that goes) with a request still open: the request is over, logged as
+        // answered first (a mirror's log is its machine's, which does this itself)
+        if matches!(ev, Event::TurnEnded(_) | Event::Closed(_)) && self.sessions.get(sid).is_some_and(|s| s.remote.is_none() && !s.pending.is_empty()) {
+            let tx = self.sessions.get(sid).and_then(|s| s.commands.clone());
+            self.answer_open(sid, tx.as_ref());
+        }
         let Some(s) = self.sessions.get_mut(sid) else { return };
         let before = s.info.clone();
         let at = now_ms();
@@ -338,12 +344,34 @@ impl Inner {
 
     /// The turn guard stops the session's turn (`guard.rs`): the agent is told to cancel it, the windows why.
     fn guard_stop(&mut self, sid: &str, why: String) {
-        let Some(s) = self.sessions.get(sid) else { return };
-        if let Some(tx) = &s.commands {
-            let _ = tx.try_send(acp::Command::Cancel);
+        if !self.sessions.contains_key(sid) {
+            return;
         }
+        self.cancel_turn(sid);
         log(&format!("session {sid}: the turn guard stopped the turn: {why}"));
         self.record(sid, Event::Guarded(why));
+    }
+
+    /// A turn stopped (Stop, the turn guard): `session/cancel`, then its open permission requests answered
+    /// "cancelled", as ACP has a client do (an agent may wait for them to end the turn), each logged as answered:
+    /// unanswered, their buttons stayed in every window and the session read Waiting at its next turns.
+    fn cancel_turn(&mut self, sid: &str) {
+        let Some(tx) = self.sessions.get(sid).and_then(|s| s.commands.clone()) else { return };
+        let _ = tx.try_send(acp::Command::Cancel);
+        self.answer_open(sid, Some(&tx));
+    }
+
+    /// The session's open permission requests logged as answered "cancelled", oldest first, and so answered to
+    /// its agent while it runs (`tx`).
+    fn answer_open(&mut self, sid: &str, tx: Option<&async_channel::Sender<acp::Command>>) {
+        let mut ids: Vec<u64> = self.sessions.get(sid).map(|s| s.pending.iter().copied().collect()).unwrap_or_default();
+        ids.sort_unstable();
+        for id in ids {
+            self.record(sid, Event::Answered { id, label: "cancelled".into() });
+            if let Some(tx) = tx {
+                let _ = tx.try_send(acp::Command::Permission(id, None));
+            }
+        }
     }
 
     /// The turns run past their minutes (the guard's other limits are checked as the events come).
@@ -677,11 +705,7 @@ fn handle(service: &Service, client: u64, msg: ToService) {
             }
         }
         ToService::Prompt { sid, text } => send_prompt(&mut g, &sid, text),
-        ToService::Cancel { sid } => {
-            if let Some(tx) = g.sessions.get(&sid).and_then(|s| s.commands.clone()) {
-                let _ = tx.try_send(acp::Command::Cancel);
-            }
-        }
+        ToService::Cancel { sid } => g.cancel_turn(&sid),
         ToService::Permission { sid, id, option, label } => {
             let Some(s) = g.sessions.get(&sid) else { return };
             // the first window to answer wins; the others see `Answered`
@@ -866,6 +890,76 @@ mod tests {
         drop(rx);
         send_prompt(&mut inner, "s", "two".into());
         assert_eq!(inner.sessions["s"].info.prompts, 1, "the agent never got it");
+    }
+
+    fn ask(inner: &mut Inner, id: u64) {
+        let request: agent_client_protocol::v1::schema::RequestPermissionRequest = serde_json::from_value(serde_json::json!({
+            "sessionId": "local-1",
+            "toolCall": {"toolCallId": format!("t{id}"), "title": "rm -rf build"},
+            "options": [{"optionId": "allow", "name": "Allow once", "kind": "allow_once"}]
+        }))
+        .unwrap();
+        inner.record("s", Event::Permission { id, request });
+    }
+
+    /// A window watching session "s": what it gets, as events.
+    fn watch(inner: &mut Inner) -> mpsc::Receiver<Arc<str>> {
+        let (tx, rx) = mpsc::channel();
+        inner.clients.insert(1, Client { tx, version: VERSION, stats: false });
+        inner.sessions.get_mut("s").unwrap().watchers.insert(1);
+        rx
+    }
+
+    fn got(rx: &mpsc::Receiver<Arc<str>>) -> Vec<Event> {
+        rx.try_iter()
+            .filter_map(|l| match serde_json::from_str::<FromService>(&l).unwrap() {
+                FromService::Event { ev, .. } => Some(*ev),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn answers(events: &[Event]) -> Vec<(u64, String)> {
+        events.iter().filter_map(|ev| if let Event::Answered { id, label } = ev { Some((*id, label.clone())) } else { None }).collect()
+    }
+
+    /// Stop while the agent asks: the agent is told cancel, then "cancelled" for each request, which every
+    /// window sees answered; the session is Running (stopping), not Waiting, until the turn's end.
+    #[test]
+    fn stop_answers_the_open_requests_cancelled() {
+        let mut inner = Inner::default();
+        session(&mut inner, "s");
+        let (tx, commands) = async_channel::unbounded();
+        inner.sessions.get_mut("s").unwrap().commands = Some(tx);
+        let rx = watch(&mut inner);
+        inner.record("s", Event::Prompt("clean up".into()));
+        ask(&mut inner, 3);
+        ask(&mut inner, 2);
+        assert_eq!(inner.sessions["s"].info.status, Status::Waiting);
+        inner.cancel_turn("s");
+        let sent: Vec<String> = std::iter::from_fn(|| commands.try_recv().ok()).map(|c| format!("{c:?}")).collect();
+        assert_eq!(sent, ["Cancel", "Permission(2, None)", "Permission(3, None)"]);
+        assert_eq!(answers(&got(&rx)), [(2, "cancelled".to_string()), (3, "cancelled".to_string())]);
+        assert_eq!(inner.sessions["s"].info.status, Status::Running);
+        assert!(inner.sessions["s"].pending.is_empty());
+        inner.record("s", Event::TurnEnded("Cancelled".into()));
+        assert_eq!(inner.sessions["s"].info.status, Status::Ready);
+        assert!(answers(&got(&rx)).is_empty(), "nothing more to answer");
+    }
+
+    /// A turn that ends with a request open (the agent gave up on it): logged answered before the end.
+    #[test]
+    fn a_turn_ending_with_a_request_open_answers_it() {
+        let mut inner = Inner::default();
+        session(&mut inner, "s");
+        let rx = watch(&mut inner);
+        inner.record("s", Event::Prompt("clean up".into()));
+        ask(&mut inner, 5);
+        inner.record("s", Event::TurnEnded("EndTurn".into()));
+        let events = got(&rx);
+        assert_eq!(answers(&events), [(5, "cancelled".to_string())]);
+        assert!(matches!(&events[events.len() - 2..], [Event::Answered { .. }, Event::TurnEnded(_)]));
+        assert_eq!(inner.sessions["s"].info.status, Status::Ready);
     }
 
     #[test]

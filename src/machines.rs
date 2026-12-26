@@ -314,7 +314,10 @@ fn set_state(service: &Service, name: &str, state: State, why: &str) {
 
 /// The link went: what waited for an answer from there gets one now.
 fn down(service: &Service, name: &str, why: &str) {
-    let mut g = service.lock();
+    down_in(&mut service.lock(), name, why);
+}
+
+fn down_in(g: &mut Inner, name: &str, why: &str) {
     let Some(l) = g.machines.get_mut(name) else { return };
     l.tx = None;
     // said once, not at every try
@@ -344,8 +347,23 @@ fn down(service: &Service, name: &str, why: &str) {
     for (c, rest, ask) in asks {
         g.send(c, &ask.failed(&under(name, &rest), format!("{name} can't be reached ({why})")));
     }
+    // its sessions here stay as last heard (Running, Waiting) though nothing more will come from them: they read
+    // closed, "{name} can't be reached", until the link's next list has them as they are (a window shows them
+    // offline, out of the waiting count and of a turn's end notification)
+    let prefix = format!("{name}/");
+    let mut gone = false;
+    for s in g.sessions.values_mut().filter(|s| s.remote.as_ref().is_some_and(|r| r.machine == name) && s.info.sid.starts_with(&prefix)) {
+        if s.info.status != crate::proto::Status::Closed {
+            s.info.status = crate::proto::Status::Closed;
+            s.info.closed = format!("{name} can't be reached");
+            gone = true;
+        }
+    }
+    if gone {
+        g.broadcast_list();
+    }
     if news {
-        broadcast(&g);
+        broadcast(g);
     }
 }
 
@@ -691,6 +709,7 @@ pub fn traffic(g: &mut Inner, client: u64, sid: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::proto::Status;
 
     #[test]
     fn machines_toml_names_them_plainly() {
@@ -770,6 +789,28 @@ mod tests {
         g.machines.get_mut("hp").unwrap().tx = None;
         ask(&mut g, 1, "hp", Ask::Delete { id: "hermes".into(), agent: vec![], session: "x".into() });
         assert!(matches!(got(&r1), FromService::DeletedOf { error, .. } if error.contains("can't be reached")));
+    }
+
+    /// The link lost: its sessions mirrored here stop reading Running or Waiting (nothing more will come from
+    /// them), every window is told; the next list from there has them as they are.
+    #[test]
+    fn a_lost_link_closes_its_mirrors_until_the_next_list() {
+        let (mut g, [r1, _], _) = reached(9);
+        let info = |sid: &str, status| SessionInfo { sid: sid.into(), status, ..Default::default() };
+        sessions(&mut g, "hp", vec![info("a", Status::Running), info("b", Status::Waiting), info("c", Status::Ready)]);
+        while r1.try_recv().is_ok() {}
+        down_in(&mut g, "hp", "Timeout, server hp not responding.");
+        let status = |g: &Inner, sid: &str| (g.sessions[sid].info.status, g.sessions[sid].info.closed.clone());
+        for sid in ["hp/a", "hp/b", "hp/c"] {
+            assert_eq!(status(&g, sid), (Status::Closed, "hp can't be reached".to_string()), "{sid}");
+        }
+        let lists: Vec<FromService> = r1.try_iter().map(|l| serde_json::from_str(&l).unwrap()).collect();
+        assert!(lists.iter().any(|m| matches!(m, FromService::Sessions { list } if list.iter().all(|s| s.status == Status::Closed))), "{lists:?}");
+        // back: as it says they are
+        sessions(&mut g, "hp", vec![info("a", Status::Ready), info("b", Status::Waiting)]);
+        assert_eq!(status(&g, "hp/a").0, Status::Ready);
+        assert_eq!(status(&g, "hp/b").0, Status::Waiting);
+        assert!(!g.sessions.contains_key("hp/c"));
     }
 
     #[test]

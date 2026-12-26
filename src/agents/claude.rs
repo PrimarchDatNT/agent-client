@@ -54,6 +54,31 @@ fn transcript(store: &Path, cwd: &str, id: &str) -> Option<PathBuf> {
     std::fs::read_dir(&projects).ok()?.flatten().map(|e| e.path().join(&name)).find(|p| p.is_file())
 }
 
+/// The sessions a Claude Code process runs now, on this machine: each one writes `sessions/<pid>.json` in the
+/// store (`{"pid":…,"sessionId":…}`) while it runs, a terminal's claude as one under an adapter. Only those
+/// files are read (beside them its `<pid>.<hash>.key` files, which aren't), and a pid no process has any more
+/// doesn't count (the file of one that crashed stays).
+pub fn live_sessions() -> std::collections::HashSet<String> {
+    live_sessions_in(&store())
+}
+
+fn live_sessions_in(store: &Path) -> std::collections::HashSet<String> {
+    let Ok(dir) = std::fs::read_dir(store.join("sessions")) else { return Default::default() };
+    dir.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(p).ok()?).ok())
+        .filter(|v| v.get("pid").and_then(|p| p.as_i64()).and_then(|p| i32::try_from(p).ok()).is_some_and(alive))
+        .filter_map(|v| v.get("sessionId")?.as_str().map(String::from))
+        .collect()
+}
+
+/// Whether process `pid` runs (signal 0 checks without sending; EPERM: it runs as another user).
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 sends nothing
+    pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
 /// Claude Code's folder for a project: its path with every character but ASCII letters and digits as `-`.
 fn project_dir(cwd: &str) -> String {
     cwd.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
@@ -94,6 +119,26 @@ pub fn drop_parent_markers() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A store of its own: a session whose process runs, one whose process is gone, a key file beside them.
+    #[test]
+    fn a_session_counts_as_live_while_its_process_runs() {
+        let store = std::env::temp_dir().join(format!("acx-claude-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&store);
+        let dir = store.join("sessions");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut gone = std::process::Command::new("true").spawn().unwrap();
+        let gone_pid = gone.id();
+        gone.wait().unwrap();
+        let me = std::process::id();
+        std::fs::write(dir.join(format!("{me}.json")), format!("{{\"pid\":{me},\"sessionId\":\"running\",\"kind\":\"interactive\"}}")).unwrap();
+        std::fs::write(dir.join(format!("{gone_pid}.json")), format!("{{\"pid\":{gone_pid},\"sessionId\":\"crashed\"}}")).unwrap();
+        std::fs::write(dir.join(format!("{me}.abc.key")), "{\"pid\":1,\"sessionId\":\"a-key\"}").unwrap();
+        let live = live_sessions_in(&store);
+        assert_eq!(live.into_iter().collect::<Vec<_>>(), ["running"]);
+        assert!(live_sessions_in(&store.join("none")).is_empty());
+        std::fs::remove_dir_all(&store).unwrap();
+    }
 
     #[test]
     fn the_adapter_is_told_from_a_program_before_it() {

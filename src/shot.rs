@@ -6,7 +6,7 @@
 //! window as the service's client: three sessions in the tree, the conversation in the selected one. SHOT_LIVE
 //! connects to this machine's real service (AGENT_CLIENT_DIR) and draws what it shows after SHOT_WAIT seconds; its
 //! new sessions run SHOT_AGENT (a command, split at spaces: `python3 scripts/fake-agent.py`) instead of hermes-acp,
-//! on the machine SHOT_HOST when set. SHOT_MACHINES (with SHOT_SESSIONS) has the service reach two machines.
+//! on the machine SHOT_HOST when set. SHOT_MACHINES (with SHOT_SESSIONS) has the service reach two machines, SHOT_DOWN with hp's link lost.
 //! SHOT_HISTORY puts three made-up past sessions of two agents in HISTORY (with SHOT_SESSIONS; SHOT_CLICK on a row's
 //! trash asks to delete it; SHOT_HOVER=X,Y leaves the pointer there). SHOT_NEW=FOLDER opens the new-session dialog
 //! (with SHOT_SESSIONS) with FOLDER typed: one ending in `/` lists completions, one with "nope" names no folder. SHOT_TRAJ the Trajectory tab: SHOT_PICK=N opens its Nth record on the tab SHOT_TAB=N, SHOT_NOTOOLS hides tool runs.
@@ -28,7 +28,7 @@ pub fn run(out: &Path, replay: Option<&Path>) {
         None => (made_up(), ApiTrace::default(), vec![]),
     };
     let ts = gpui_platform::current_platform(true).text_system();
-    let mut cx = gpui::HeadlessAppContext::with_platform(ts, std::sync::Arc::new(()), || gpui_platform::current_headless_renderer());
+    let mut cx = gpui::HeadlessAppContext::with_platform(ts, std::sync::Arc::new(()), gpui_platform::current_headless_renderer);
     cx.update(|cx| {
         gpui_component::init(cx);
         crate::style::init(cx);
@@ -253,7 +253,9 @@ fn sessions_window(thread: Thread, api: ApiTrace, trace: Vec<TraceLine>, window:
         hub.agents = vec![def("hermes", "Hermes", "/home/datnt/.local/bin/hermes-acp"), def("claude", "Claude Code", "/usr/bin/claude-agent-acp"), def("openclaw", "OpenClaw", "/home/datnt/.local/bin/openclaw")];
         if machines {
             use crate::proto::{Link, MachineInfo};
-            let hp = MachineInfo { name: "hp".into(), state: Link::Up, host: "hp".into(), version: crate::proto::VERSION, agents: vec![hub.agents[0].clone(), hub.agents[2].clone()], ..Default::default() };
+            // SHOT_DOWN: hp's link lost (its sessions read offline)
+            let (state, why) = if std::env::var_os("SHOT_DOWN").is_some() { (Link::Down, "Timeout, server hp not responding.".to_string()) } else { (Link::Up, String::new()) };
+            let hp = MachineInfo { name: "hp".into(), state, why, host: "hp".into(), version: crate::proto::VERSION, agents: vec![hub.agents[0].clone(), hub.agents[2].clone()], ..Default::default() };
             let desk = MachineInfo { name: "desk".into(), state: Link::Down, why: "connect to host desk port 22: No route to host".into(), ..Default::default() };
             hub.machines = vec![hp, desk];
         }

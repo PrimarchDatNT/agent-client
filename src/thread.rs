@@ -31,6 +31,8 @@ pub struct Tool {
     pub input: String,
     /// what the tool returned: its text content, else the raw output
     pub output: String,
+    /// its turn ended (Stop, an error) or its session went while it ran: no update will say it is done
+    pub stopped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -103,6 +105,23 @@ impl Thread {
         Some(self.push(Entry::Done { took_ms: at.saturating_sub(from), at_ms: at, stopped }))
     }
 
+    /// The turn's tools still running when it ended (or its session went): marked stopped, as no update will
+    /// come for them (a Stop in the middle of a command left its spinner and "Running…" for good).
+    pub fn stop_tools(&mut self) -> Vec<Change> {
+        let from = self.entries.iter().rposition(|e| matches!(e, Entry::User(_))).map_or(0, |i| i + 1);
+        let mut out = vec![];
+        for (index, e) in self.entries.iter_mut().enumerate().skip(from) {
+            if let Entry::Tool(t) = e
+                && matches!(t.status, ToolCallStatus::Pending | ToolCallStatus::InProgress)
+                && !t.stopped
+            {
+                t.stopped = true;
+                out.push(Change { index, new: false });
+            }
+        }
+        out
+    }
+
     /// The session went away in the middle of a turn: that turn gets no `Done`.
     pub fn drop_turn(&mut self) {
         self.turn_at = None;
@@ -121,6 +140,7 @@ impl Thread {
                     status: t.status,
                     input: String::new(),
                     output: String::new(),
+                    stopped: false,
                 };
                 // a new call's text content is what it runs (Hermes: "$ ls -1"), unless it arrives already done
                 let done = matches!(tool.status, ToolCallStatus::Completed | ToolCallStatus::Failed);
@@ -364,6 +384,24 @@ mod tests {
         assert_eq!((tool.input.as_str(), tool.output.as_str(), tool.status), ("ls -la", "a\nb", ToolCallStatus::Completed));
         assert_eq!(t.entries[3], Entry::Agent("Two files.".into()));
         assert_eq!(t.entries.len(), 4);
+    }
+
+    /// Stopped in the middle of two tools (one done): the running one reads stopped, the earlier turn's
+    /// running tool (left so by an older build) is not this turn's, and a second stop changes nothing.
+    #[test]
+    fn a_turns_running_tools_read_stopped_at_its_end() {
+        let mut t = Thread::default();
+        let call = |id: &str| SessionUpdate::ToolCall(ToolCall::new(id.to_string(), "ls").kind(ToolKind::Execute).status(ToolCallStatus::InProgress));
+        t.prompt("first".into(), 1_000);
+        t.apply(call("old"));
+        t.prompt("second".into(), 2_000);
+        t.apply(call("a"));
+        t.apply(SessionUpdate::ToolCallUpdate(ToolCallUpdate::new("a", ToolCallUpdateFields::new().status(ToolCallStatus::Completed))));
+        t.apply(call("b"));
+        assert_eq!(t.stop_tools(), [Change { index: 4, new: false }]);
+        let stopped: Vec<(String, bool)> = t.entries.iter().filter_map(|e| if let Entry::Tool(x) = e { Some((x.id.clone(), x.stopped)) } else { None }).collect();
+        assert_eq!(stopped, [("old".to_string(), false), ("a".to_string(), false), ("b".to_string(), true)]);
+        assert!(t.stop_tools().is_empty());
     }
 
     #[test]

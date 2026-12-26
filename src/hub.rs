@@ -358,9 +358,29 @@ impl Hub {
         }
     }
 
+    /// The session `sid` shown, when the list has it: a notification of one closed since (or continued in a new
+    /// one) left the window on "Opening a session…" until the list next changed.
     pub fn select(&mut self, sid: &str, cx: &mut Context<Self>) {
+        if !self.sessions.iter().any(|s| s.sid == sid) {
+            return;
+        }
         self.selected = Some(sid.to_string());
         cx.notify();
+    }
+
+    /// Why `machine` can't be reached now (a session's `MACHINE`, `hp/desk` through hp: its first part), when
+    /// it can't; None for the service's own machine.
+    pub fn unreachable(&self, machine: &str) -> Option<String> {
+        let first = machine.split('/').next().unwrap_or_default();
+        if first.is_empty() {
+            return None;
+        }
+        match self.machine_info(first) {
+            Some(m) if m.state == Link::Up => None,
+            Some(m) if m.why.is_empty() => Some("connecting".into()),
+            Some(m) => Some(m.why.clone()),
+            None => Some("not reached by this service".into()),
+        }
     }
 
     /// The command of the window's agent: its own (`-- AGENT COMMAND`), else none for the service to choose
@@ -646,6 +666,8 @@ impl Hub {
                 self.asked_new = false;
                 self.continuing = None;
                 self.past_pending = None;
+                // the machines' load as last heard is not theirs now: MACHINE shows none until the service is back
+                self.stats.clear();
             }
             Incoming::Msg(FromService::Hello { version, agents, name, machines, .. }) => {
                 self.service_version = version;
@@ -660,6 +682,13 @@ impl Hub {
                 }
             }
             Incoming::Msg(FromService::Machines { list }) => {
+                // a machine that came up lists again the folders it answered nothing for while it was down (a
+                // session's place and icon stayed `/home/…` and `>_` until the app restarted)
+                let back: Vec<String> = list.iter().filter(|m| m.state == Link::Up && self.machine_info(&m.name).is_none_or(|was| was.state != Link::Up)).map(|m| m.name.clone()).collect();
+                for name in back {
+                    let (prefix, nested) = (format!("{name}\n"), format!("{name}/"));
+                    self.folders.retain(|k, f| f.is_some() || !(k.starts_with(&prefix) || k.starts_with(&nested)));
+                }
                 self.machines = list;
                 // a machine that came up (or a newer build there) lists its agents' sessions now
                 self.want_history(false);
@@ -868,14 +897,16 @@ impl Hub {
         if machine.is_empty() { &self.host } else { machine }
     }
 
-    /// "hp · ~/gp-creative": where a session runs, its folder shortened against the home there.
+    /// "hp · ~/gp-creative": where a session runs, its folder shortened against the home there; on the service's
+    /// own machine the folder alone (its name, "datnt1s-Mac-mini", took the row's width before the folder and
+    /// the time could show; the status bar names it).
     pub fn place(&self, machine: &str, cwd: &str) -> String {
         let home = self.folder(machine, cwd).map(|f| f.home.clone()).unwrap_or_default();
         let short = match cwd.strip_prefix(&home) {
             Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
             _ => cwd.to_string(),
         };
-        format!("{} · {short}", self.machine_name(machine))
+        if machine.is_empty() { short } else { format!("{machine} · {short}") }
     }
 }
 
