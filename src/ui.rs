@@ -50,9 +50,10 @@ const SESSION_H: f32 = 56.0;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const SPIN_MS: u64 = 80;
 const SPIN_BEHIND_MS: u64 = 1000;
-/// The new-session dialog: its distance from the window's top, the height of its folder rows (8 of 30 px)
+/// The new-session dialog: its distance from the window's top, a folder row's height, and its rows' (8 of them)
 const NEW_TOP: f32 = 96.;
-const NEW_ROWS_H: f32 = 240.;
+const NEW_ROW_H: f32 = 34.;
+const NEW_ROWS_H: f32 = 8. * NEW_ROW_H;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -1905,13 +1906,13 @@ impl ChatView {
         let chip = |id: SharedString, label: String, on: bool| {
             div()
                 .id(id)
-                .h(px(28.))
-                .px(px(12.))
+                .h(px(32.))
+                .px(px(14.))
                 .flex()
                 .items_center()
-                .rounded(px(14.))
+                .rounded(px(16.))
                 .border_1()
-                .text_size(px(13.))
+                .text_size(px(15.))
                 .when(on, |d| d.bg(ca(ACCENT, 0.12)).border_color(ca(ACCENT, 0.6)).text_color(c(ACCENT)))
                 .when(!on, |d| d.bg(c(BG_INPUT)).border_color(c(BORDER_INPUT)).text_color(c(FG)).cursor_pointer().hover(|s| s.bg(c(SEL_OFF))))
                 .when(!label.is_empty(), |d| d.child(label))
@@ -1939,7 +1940,7 @@ impl ChatView {
         if agents.is_empty() && machine.is_empty() {
             chips = chips.child(chip("new-agent-only".into(), self.label.clone(), true));
         } else if agents.is_empty() {
-            chips = chips.child(div().text_size(px(12.5)).text_color(c(FG_DIM)).child(if up { "No agent found there." } else { "Its agents show once it is reached." }));
+            chips = chips.child(div().text_size(px(14.)).text_color(c(FG_DIM)).child(if up { "No agent found there." } else { "Its agents show once it is reached." }));
         }
         for d in agents {
             let on = d.id == self.new_agent;
@@ -1957,15 +1958,15 @@ impl ChatView {
             list = list.child(
                 h_flex()
                     .id(SharedString::from(format!("new-row-{i}")))
-                    .h(px(30.))
+                    .h(px(NEW_ROW_H))
                     .px(px(10.))
                     .gap(px(10.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(SEL_OFF)))
-                    .child(div().flex_none().text_size(px(13.)).text_color(c(if sug.recent { ACCENT } else { FG_DIM })).child(if sug.recent { "↺" } else { "›" }))
-                    .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).text_color(c(FG)).child(sug.path.clone()))
-                    .when(sug.recent, |d| d.child(div().flex_none().text_size(px(11.5)).text_color(c(FG_DIM)).child("recent")))
+                    .child(div().flex_none().text_size(px(15.)).text_color(c(if sug.recent { ACCENT } else { FG_DIM })).child(if sug.recent { "↺" } else { "›" }))
+                    .child(div().flex_1().min_w_0().truncate().text_size(px(15.)).text_color(c(FG)).child(sug.path.clone()))
+                    .when(sug.recent, |d| d.child(div().flex_none().text_size(px(13.)).text_color(c(FG_DIM)).child("recent")))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         if sug.recent {
                             this.start_new(Some(path.clone()), cx);
@@ -1985,7 +1986,7 @@ impl ChatView {
                     })),
             );
         }
-        let note = |text: String, color: u32| div().text_size(px(12.)).text_color(c(color)).whitespace_normal().child(text);
+        let note = |text: String, color: u32| div().text_size(px(13.5)).text_color(c(color)).whitespace_normal().child(text);
         let mut notes = v_flex().gap(px(4.));
         if old {
             notes = notes.child(note("The agent service here is an older build: it starts the window's agent only, and lists no folders.".into(), WAIT));
@@ -2000,12 +2001,12 @@ impl ChatView {
         }
         let cancel = div()
             .id("new-cancel")
-            .h(px(30.))
-            .px(px(14.))
+            .h(px(34.))
+            .px(px(16.))
             .flex()
             .items_center()
             .rounded(px(6.))
-            .text_size(px(13.))
+            .text_size(px(15.))
             .text_color(c(FG))
             .bg(c(BG_INPUT))
             .border_1()
@@ -2019,12 +2020,12 @@ impl ChatView {
             }));
         let start = div()
             .id("new-start")
-            .h(px(30.))
-            .px(px(14.))
+            .h(px(34.))
+            .px(px(16.))
             .flex()
             .items_center()
             .rounded(px(6.))
-            .text_size(px(13.))
+            .text_size(px(15.))
             .text_color(c(ACCENT))
             .bg(ca(ACCENT, 0.12))
             .border_1()
@@ -2053,22 +2054,22 @@ impl ChatView {
             .child(
                 v_flex()
                     .id("new-card")
-                    .w(px(520.))
-                    .p(px(18.))
-                    .gap(px(12.))
+                    .w(px(600.))
+                    .p(px(20.))
+                    .gap(px(14.))
                     .rounded(px(10.))
                     .bg(c(BG_MENU))
                     .border_1()
                     .border_color(c(BORDER_INPUT))
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    .child(div().text_size(px(15.)).text_color(c(FG_STRONG)).child("New session"))
-                    .when(!machines.is_empty(), |d| d.child(v_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Machine")).child(hosts)))
-                    .child(v_flex().gap(px(6.)).child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Agent")).child(chips))
+                    .child(div().text_size(px(18.)).text_color(c(FG_STRONG)).child("New session"))
+                    .when(!machines.is_empty(), |d| d.child(v_flex().gap(px(6.)).child(div().text_size(px(13.5)).text_color(c(FG_DIM)).child("Machine")).child(hosts)))
+                    .child(v_flex().gap(px(6.)).child(div().text_size(px(13.5)).text_color(c(FG_DIM)).child("Agent")).child(chips))
                     .child(
                         v_flex()
                             .gap(px(6.))
-                            .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child("Folder"))
-                            .child(div().rounded(px(6.)).border_1().border_color(c(BORDER_INPUT)).bg(c(BG_INPUT)).child(Input::new(&self.new_folder).appearance(false))),
+                            .child(div().text_size(px(13.5)).text_color(c(FG_DIM)).child("Folder"))
+                            .child(div().rounded(px(6.)).border_1().border_color(c(BORDER_INPUT)).bg(c(BG_INPUT)).child(gpui_component::Sizable::with_size(Input::new(&self.new_folder).appearance(false), gpui_component::Size::Large).text_size(px(16.)))),
                     )
                     // as high as 8 rows however many there are
                     .child(div().id("new-rows").h(px(NEW_ROWS_H)).overflow_y_scroll().child(list))
@@ -2076,7 +2077,7 @@ impl ChatView {
                     .child(
                         h_flex()
                             .gap(px(8.))
-                            .child(div().flex_1().text_size(px(11.5)).text_color(c(FG_DIM)).child("Enter starts · Esc cancels"))
+                            .child(div().flex_1().text_size(px(13.)).text_color(c(FG_DIM)).child("Enter starts · Esc cancels"))
                             .child(cancel)
                             .child(start),
                     ),
