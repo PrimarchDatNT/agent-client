@@ -36,6 +36,13 @@ pub const DANGER: u32 = 0xf28b82;
 pub const ACCENT: u32 = 0x41c77c;
 pub const WAIT: u32 = 0xe8b33c;
 pub const WORK: u32 = 0x6aaef0;
+/// A dialog's main action (Start, Continue) and a destructive one (Delete), filled, in white: the accent and
+/// DANGER are too light for white text (2.2:1 on ACCENT), these hold it at 4.5:1 or more; a shade lighter on hover
+pub const CTA: u32 = 0x1c874b;
+pub const CTA_HOVER: u32 = 0x229a57;
+pub const CTA_DANGER: u32 = 0xc0392b;
+pub const CTA_DANGER_HOVER: u32 = 0xd2453a;
+pub const CTA_TEXT: u32 = 0xffffff;
 /// The chat as the user's terminal draws Claude Code: Ghostty's profile "Materia Manjaro" (~/.config/ghostty/config,
 /// copied from Apple Terminal), its 16 colors and RobotoMono Nerd Font Propo Medium at 16. Claude Code's "Dark Green"
 /// theme (dark-ansi) draws with the ANSI colors, so each role takes the ANSI color it has there. The background and

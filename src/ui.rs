@@ -1828,7 +1828,7 @@ impl ChatView {
             this.ask_delete = None;
             cx.notify();
         }));
-        let delete = button("delete-confirm", "Delete", DANGER, ca(DANGER, 0.14), ca(DANGER, 0.24)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+        let delete = cta("delete-confirm", "Delete", true).h(px(30.)).px(px(14.)).text_size(px(13.)).on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
             this.ask_delete = None;
             if let Some(h) = this.hub_entity() {
                 h.update(cx, |h, cx| h.delete_past(&key, &p, cx));
@@ -2018,23 +2018,12 @@ impl ChatView {
                 this.new_open = false;
                 cx.notify();
             }));
-        let start = div()
-            .id("new-start")
+        let start = cta("new-start", "Start", false)
             .h(px(34.))
             .px(px(16.))
-            .flex()
-            .items_center()
-            .rounded(px(6.))
             .text_size(px(15.))
-            .text_color(c(ACCENT))
-            .bg(ca(ACCENT, 0.12))
-            .border_1()
-            .border_color(ca(ACCENT, 0.6))
-            .child("Start")
-            .when(!can_start, |d| d.opacity(0.45))
-            .when(can_start, |d| {
-                d.cursor_pointer().hover(|s| s.bg(ca(ACCENT, 0.2))).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_new(None, cx)))
-            });
+            .when(!can_start, |d| d.opacity(0.45).cursor_default().hover(|s| s.bg(c(CTA)).border_color(c(CTA))))
+            .when(can_start, |d| d.on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_new(None, cx))));
         div()
             .id("new-backdrop")
             .absolute()
@@ -2278,7 +2267,7 @@ impl ChatView {
             .text_color(c(WAIT))
             .child(div().flex_1().min_w_0().truncate().child(format!("Stopped by the turn guard: {why}. Go on?")))
             .when(can, |d| {
-                d.child(action("guard-go", "Continue", true).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_on(false, cx))))
+                d.child(cta("guard-go", "Continue", false).h(px(26.)).px(px(12.)).rounded(px(5.)).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_on(false, cx))))
                     .when(unlimited, |d| d.child(action("guard-go-free", "Continue without limits", false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.go_on(true, cx)))))
             })
             .into_any_element()
@@ -2309,20 +2298,11 @@ impl ChatView {
             .child(div().text_size(px(14.)).text_color(c(FG_MUTED)).child(if opening { "Opening a session…" } else { "No session open." }))
             .when(!opening, |d| {
                 d.child(
-                    div()
-                        .id("open-first")
+                    cta("open-first", "New session…", false)
                         .h(px(30.))
                         .px(px(12.))
-                        .flex()
-                        .items_center()
                         .rounded(px(5.))
-                        .bg(ca(ACCENT, 0.12))
-                        .border_1()
-                        .border_color(ca(ACCENT, 0.6))
                         .text_size(px(13.))
-                        .text_color(c(ACCENT))
-                        .cursor_pointer()
-                        .child("New session…")
                         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_new(window, cx))),
                 )
                 .child(div().text_size(px(12.)).text_color(c(FG_DIM)).child(format!("or open one from HISTORY · {} finds any session", if MAC { "⌘K" } else { "Ctrl+Shift+K" })))
@@ -2344,19 +2324,10 @@ impl ChatView {
             .child(div().flex_1().min_w_0().truncate().child(line))
             .when(can, |d| {
                 d.child(
-                    div()
-                        .id("continue")
+                    cta("continue", "Continue", false)
                         .h(px(26.))
                         .px(px(12.))
-                        .flex()
-                        .items_center()
                         .rounded(px(5.))
-                        .bg(ca(ACCENT, 0.12))
-                        .border_1()
-                        .border_color(ca(ACCENT, 0.6))
-                        .text_color(c(ACCENT))
-                        .cursor_pointer()
-                        .child("Continue")
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                             if let Some(h) = this.hub_entity() {
                                 let sid = this.sid.clone();
@@ -3267,6 +3238,25 @@ fn clock_12h(at_ms: u64) -> String {
 fn am_pm(hour: u32, min: u32) -> String {
     let h = if hour.is_multiple_of(12) { 12 } else { hour % 12 };
     format!("{h}:{min:02} {}", if hour < 12 { "AM" } else { "PM" })
+}
+
+/// A dialog's main action: filled, white text (`danger`: a destructive one, in red), a shade lighter on hover.
+/// The caller sizes it (height, padding, text size) and adds its click.
+fn cta(id: impl Into<gpui::ElementId>, label: &'static str, danger: bool) -> Stateful<Div> {
+    let (fill, hover) = if danger { (CTA_DANGER, CTA_DANGER_HOVER) } else { (CTA, CTA_HOVER) };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .rounded(px(6.))
+        .bg(c(fill))
+        .border_1()
+        .border_color(c(fill))
+        .text_color(c(CTA_TEXT))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .hover(move |s| s.bg(c(hover)).border_color(c(hover)))
+        .child(label)
 }
 
 /// A line with a gutter: `mark` in a fixed column (the bullet), the body beside it.
