@@ -20,6 +20,7 @@
 //! kind = "hermes"                            # optional: told from the command
 //! ```
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -156,14 +157,14 @@ impl Kind {
     /// The sessions of `list` (as the agent run by `command` listed them) that are its own and not open
     /// elsewhere. Claude Code lists the sessions a claude runs now too (in a terminal, in claude-sessions): they
     /// are left out (`claude::live_sessions`), as opening one here too would have two processes write it (and
-    /// their updates kept moving them up HISTORY). Every Claude agent of a machine lists the same store
+    /// their updates kept moving them up HISTORY); the ones open in this service (`open`: their ACP ids) stay, as
+    /// the window hides them while they are open and shows them once closed, with no new list. Every Claude agent of a machine lists the same store
     /// (`~/.claude/projects`): where `agents` has more than one, one run through a program before the adapter
     /// (claude-local) keeps those sent to a custom endpoint, the adapter run as it is the others
     /// (`claude::custom_endpoint`), so that each shows once and opens on the model it ran on.
-    pub fn own_past(self, agents: &[AgentDef], command: &[String], list: Vec<PastSession>) -> Vec<PastSession> {
+    pub fn own_past(self, agents: &[AgentDef], command: &[String], list: Vec<PastSession>, open: &HashSet<String>) -> Vec<PastSession> {
         let list = if self == Kind::Claude && crate::api::ssh_prefix(command).is_none() {
-            let live = claude::live_sessions();
-            list.into_iter().filter(|s| !live.contains(&s.id)).collect()
+            not_elsewhere(list, &claude::live_sessions(), open)
         } else {
             list
         };
@@ -180,6 +181,12 @@ impl Kind {
         let proxied = !claude::is_adapter(command);
         list.into_iter().filter(|s| custom(s) == proxied).collect()
     }
+}
+
+/// `list` without the sessions that run now (`live`) but not in this service (`open`).
+fn not_elsewhere(mut list: Vec<PastSession>, live: &HashSet<String>, open: &HashSet<String>) -> Vec<PastSession> {
+    list.retain(|s| !live.contains(&s.id) || open.contains(&s.id));
+    list
 }
 
 /// The agents HISTORY asks for their sessions while none is open (`Kind::lists_unopened`), on each machine
@@ -392,6 +399,14 @@ mod tests {
         assert_eq!(ids(Kind::Claude.own_past_by(&[claude.clone(), far.clone()], &far.command, list(), custom)).len(), 3);
         assert_eq!(ids(Kind::Claude.own_past_by(&[claude, far], &words("/opt/homebrew/bin/claude-agent-acp"), list(), custom)).len(), 3);
         assert_eq!(ids(Kind::Hermes.own_past_by(&both, &hermes.command, list(), custom)).len(), 3);
+    }
+
+    /// A session open here stays listed though its claude runs: closing it must not lose it from HISTORY.
+    #[test]
+    fn only_sessions_running_elsewhere_are_left_out() {
+        let set = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let left = not_elsewhere(vec![past("terminal"), past("here"), past("old")], &set(&["terminal", "here"]), &set(&["here"]));
+        assert_eq!(left.into_iter().map(|s| s.id).collect::<Vec<_>>(), ["here", "old"]);
     }
 
     /// HISTORY asks Hermes and Claude Code on every machine, never OpenClaw (its gateway) nor an unknown agent.

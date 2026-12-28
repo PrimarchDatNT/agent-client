@@ -11,6 +11,7 @@
 //!
 //! `decide` is the whole "when to notify" rule, pure: it is what the unit tests pin down.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::proto::{SessionInfo, Status};
@@ -39,6 +40,21 @@ pub fn decide(prev: Option<Status>, now: Status, window_open: bool, window_focus
         Status::Waiting => Some(Kind::Waiting),
         Status::Ready if prev == Status::Running || prev == Status::Waiting => Some(Kind::TurnEnded),
         _ => None,
+    }
+}
+
+/// The status each session was last heard with. One whose machine's link drops reads closed until the link is back:
+/// what it did meanwhile is told from the status before that.
+#[derive(Default)]
+pub struct Heard(HashMap<String, Status>);
+
+impl Heard {
+    /// What to tell of `list`, the sessions as they are now (`decide`).
+    pub fn news<'a>(&mut self, list: &'a [SessionInfo], window_open: bool, window_focused: bool) -> Vec<(&'a SessionInfo, Kind)> {
+        let news = list.iter().filter_map(|s| Some((s, decide(self.0.get(&s.sid).copied(), s.status, window_open, window_focused)?))).collect();
+        self.0.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
+        self.0.extend(list.iter().filter(|s| s.status != Status::Closed).map(|s| (s.sid.clone(), s.status)));
+        news
     }
 }
 
@@ -307,6 +323,21 @@ mod tests {
         // the list after (re)connecting shows sessions as they are now, not as they changed
         assert_eq!(decide(None, Status::Waiting, CLOSED.0, CLOSED.1), None);
         assert_eq!(decide(None, Status::Ready, CLOSED.0, CLOSED.1), None);
+    }
+
+    /// The link to its machine drops (its sessions read closed) and comes back.
+    #[test]
+    fn a_lost_link_hides_no_turn_that_ended_and_repeats_nothing() {
+        let list = |status| vec![SessionInfo { sid: "hp/1".into(), status, ..Default::default() }];
+        let kinds = |statuses: &[Status]| {
+            let mut heard = Heard::default();
+            let told = |&s: &Status| heard.news(&list(s), CLOSED.0, CLOSED.1).into_iter().map(|(_, k)| k).collect::<Vec<_>>();
+            statuses.iter().flat_map(told).collect::<Vec<_>>()
+        };
+        assert_eq!(kinds(&[Status::Running, Status::Closed, Status::Ready]), [Kind::TurnEnded]);
+        assert_eq!(kinds(&[Status::Running, Status::Waiting, Status::Closed, Status::Waiting]), [Kind::Waiting]);
+        assert_eq!(kinds(&[Status::Ready, Status::Closed, Status::Ready]), []);
+        assert_eq!(kinds(&[Status::Closed, Status::Ready]), []);
     }
 
     #[test]

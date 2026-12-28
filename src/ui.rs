@@ -506,7 +506,9 @@ impl ChatView {
                 Some(Status::Running) => Some(("Running", ACCENT)),
                 Some(Status::Waiting) => Some(("Waiting", WAIT)),
                 Some(Status::Starting) => Some(("Starting", WAIT)),
-                Some(_) => None,
+                // listed only while its machine can't be reached (`find::open`)
+                Some(Status::Closed) => Some(("Offline", FG_DIM)),
+                Some(Status::Ready) => None,
                 None => Some(("History", FG_DIM)),
             };
             list = list.child(

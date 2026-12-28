@@ -238,6 +238,12 @@ impl Inner {
         line(&FromService::Sessions { list: self.sessions.values().map(|s| s.info.clone()).collect() })
     }
 
+    /// The agents' ids of the sessions open in this service, for `Kind::own_past`.
+    fn open_acp(&self) -> HashSet<String> {
+        let open = self.sessions.values().filter(|s| s.remote.is_none() && s.info.status != Status::Closed);
+        open.map(|s| s.info.acp.clone()).collect()
+    }
+
     pub fn broadcast_list(&self) {
         let l = self.list();
         for c in self.clients.values() {
@@ -616,7 +622,10 @@ fn handle(service: &Service, client: u64, msg: ToService) {
                         // its sessions as it lists them, but another agent's of the same store (`Kind::own_past`),
                         // read here, off the lock
                         let ev = match ev {
-                            Event::Past { list, error } => Event::Past { list: kind.own_past(&agents::list().0, &agent, list), error },
+                            Event::Past { list, error } => {
+                                let open = service.lock().open_acp();
+                                Event::Past { list: kind.own_past(&agents::list().0, &agent, list, &open), error }
+                            }
                             ev => ev,
                         };
                         let (closed, ready) = (matches!(ev, Event::Closed(_)), matches!(ev, Event::Ready { .. }));
@@ -765,10 +774,14 @@ fn handle(service: &Service, client: u64, msg: ToService) {
         ToService::PastOf { id, agent, .. } => {
             let Some(tx) = g.clients.get(&client).map(|c| c.tx.clone()) else { return };
             let (def, kind) = pick_agent(&id, agent.clone());
+            let service = service.clone();
             // off the lock: the agent takes a second or more to start
             std::thread::spawn(move || {
                 let (caps, list, error) = match acp::once(def.command.clone(), acp::Once::List) {
-                    Ok(((list, load, delete), past)) => (agents::with_acp(kind.caps(), list, load, delete), kind.own_past(&agents::list().0, &def.command, past), String::new()),
+                    Ok(((list, load, delete), past)) => (agents::with_acp(kind.caps(), list, load, delete), {
+                        let open = service.lock().open_acp();
+                        kind.own_past(&agents::list().0, &def.command, past, &open)
+                    }, String::new()),
                     Err(e) => (kind.caps(), vec![], e),
                 };
                 let _ = tx.send(line(&FromService::PastOf { machine: String::new(), id, agent, caps, list, error }));

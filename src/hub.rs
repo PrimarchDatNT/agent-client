@@ -78,6 +78,8 @@ pub struct Hub {
     out: Option<mpsc::Sender<String>>,
     pub conn: Conn,
     pub sessions: Vec<SessionInfo>,
+    /// their statuses, for the notifications
+    heard: crate::notify::Heard,
     pub selected: Option<String>,
     views: HashMap<String, Entity<ChatView>>,
     /// the text being typed in a view the service reset (`FromService::Reset`), for the view made again
@@ -151,6 +153,14 @@ pub struct Past {
     /// asked and not come yet
     pub pending: bool,
     asked: Option<std::time::Instant>,
+}
+
+impl Past {
+    /// Whether its list has the session open as `acp`.
+    fn has(&self, acp: &str) -> bool {
+        let kind = crate::agents::Kind::of(&self.kind);
+        self.list.iter().flatten().any(|s| kind.same_session(&s.id, acp))
+    }
 }
 
 #[cfg(feature = "shot")]
@@ -258,6 +268,7 @@ impl Hub {
             out: None,
             conn: Conn::Connecting,
             sessions: vec![],
+            heard: Default::default(),
             selected: None,
             views: HashMap::new(),
             drafts: HashMap::new(),
@@ -745,7 +756,6 @@ impl Hub {
                 self.stats.insert(machine, stats);
             }
             Incoming::Msg(FromService::Sessions { mut list }) => {
-                let before: HashMap<String, Status> = self.sessions.iter().map(|s| (s.sid.clone(), s.status)).collect();
                 list.sort_by_key(|s| s.created);
                 self.views.retain(|sid, _| list.iter().any(|s| &s.sid == sid));
                 // the window's machine's sessions are in this list once it is reached: until then, nothing is
@@ -765,14 +775,12 @@ impl Hub {
                 // window's presence and focus are read here, as they are now (this runs on the UI thread)
                 let open = !cx.windows().is_empty();
                 let focused = cx.active_window().is_some();
-                for s in &list {
-                    if let Some(kind) = crate::notify::decide(before.get(&s.sid).copied(), s.status, open, focused) {
-                        let what = match kind {
-                            crate::notify::Kind::Waiting => format!("{} waits for an answer", crate::notify::describe(s)),
-                            crate::notify::Kind::TurnEnded => format!("{}: the turn ended", crate::notify::describe(s)),
-                        };
-                        crate::notify::send(s.sid.clone(), crate::notify::title(&s.label(), self.machine_name(&s.machine)), what);
-                    }
+                for (s, kind) in self.heard.news(&list, open, focused) {
+                    let what = match kind {
+                        crate::notify::Kind::Waiting => format!("{} waits for an answer", crate::notify::describe(s)),
+                        crate::notify::Kind::TurnEnded => format!("{}: the turn ended", crate::notify::describe(s)),
+                    };
+                    crate::notify::send(s.sid.clone(), crate::notify::title(&s.label(), self.machine_name(&s.machine)), what);
                 }
                 // the sessions waiting, on the app's icon
                 let waiting = list.iter().filter(|s| s.status == Status::Waiting).count();
@@ -829,7 +837,13 @@ impl Hub {
                             }
                         }
                     }
-                    crate::acp::Event::Ready { .. } | crate::acp::Event::TurnEnded(_) => self.want_past(&sid, false),
+                    crate::acp::Event::Ready { .. } => self.want_past(&sid, false),
+                    // one not listed yet (its first turn) is asked for now: closed next, it shows in HISTORY
+                    crate::acp::Event::TurnEnded(_) => {
+                        let acp = self.sessions.iter().find(|s| s.sid == sid).map(|s| s.acp.as_str()).unwrap_or_default();
+                        let new = !key.and_then(|k| self.past.get(&k)).is_some_and(|p| p.has(acp));
+                        self.want_past(&sid, new);
+                    }
                     _ => {}
                 }
                 // HISTORY's lists, and its "listing" (asked again at a turn's end)
@@ -1131,6 +1145,25 @@ mod tests {
         assert_eq!(order, ["c", "d", "a", "e"]);
         assert!(shown_now(&mut order, "f", |s| s != "c", 4).is_empty(), "c's view went: no room to make");
         assert_eq!(order, ["d", "a", "e", "f"]);
+    }
+
+    #[test]
+    fn a_list_has_the_sessions_it_names() {
+        let mut p = Past {
+            label: String::new(),
+            machine: String::new(),
+            kind: "claude".into(),
+            agent_id: String::new(),
+            command: vec![],
+            caps: Caps::default(),
+            list: None,
+            error: String::new(),
+            pending: false,
+            asked: None,
+        };
+        assert!(!p.has("new"), "not listed yet");
+        p.list = Some(vec![PastSession { id: "old".into(), ..Default::default() }]);
+        assert!(p.has("old") && !p.has("new"));
     }
 
     #[test]

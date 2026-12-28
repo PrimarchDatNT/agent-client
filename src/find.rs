@@ -38,9 +38,7 @@ pub fn matches(hay: &str, query: &str) -> bool {
 /// The open sessions (the latest used first), then the past ones not open (the latest first).
 pub fn hits(h: &Hub, query: &str) -> Vec<Hit> {
     let mut out = vec![];
-    let mut open: Vec<&SessionInfo> = h.sessions.iter().filter(|i| i.status != Status::Closed).collect();
-    open.sort_by_key(|i| std::cmp::Reverse(i.last.max(i.created)));
-    for i in open {
+    for i in open(&h.sessions, |machine| h.unreachable(machine).is_some()) {
         let title = title_of(i);
         // the place names the machine
         let sub = format!("{} · {}", i.label(), h.place(&i.machine, &i.cwd));
@@ -69,6 +67,14 @@ pub fn hits(h: &Hub, query: &str) -> Vec<Hit> {
     out.extend(past.into_iter().map(|(_, hit)| hit));
     out.truncate(MOST);
     out
+}
+
+/// The open sessions, the latest used first. Those of a machine that can't be reached read closed meanwhile
+/// (`machines::down`): they stay, offline, as in the tree.
+fn open(sessions: &[SessionInfo], offline: impl Fn(&str) -> bool) -> Vec<&SessionInfo> {
+    let mut open: Vec<&SessionInfo> = sessions.iter().filter(|i| i.status != Status::Closed || offline(&i.machine)).collect();
+    open.sort_by_key(|i| std::cmp::Reverse(i.last.max(i.created)));
+    open
 }
 
 /// A session's name in the tree: its title, else its first prompt's first line.
@@ -109,6 +115,15 @@ mod tests {
         assert!(matches(hay, "proj bug"));
         assert!(!matches(hay, "login desktop"));
         assert!(matches("Sửa lỗi đăng nhập", "đăng"));
+    }
+
+    #[test]
+    fn a_machine_out_of_reach_keeps_its_sessions() {
+        let on = |sid: &str, machine: &str, status, last| SessionInfo { machine: machine.into(), ..s(sid, status, last) };
+        let list = vec![on("closed", "", Status::Closed, 40), on("here", "", Status::Ready, 10), on("hp/1", "hp", Status::Closed, 20)];
+        let sids = |offline: &str| open(&list, |m| m == offline).iter().map(|i| i.sid.clone()).collect::<Vec<_>>();
+        assert_eq!(sids("hp"), ["hp/1", "here"]);
+        assert_eq!(sids("none"), ["here"]);
     }
 
     #[test]
